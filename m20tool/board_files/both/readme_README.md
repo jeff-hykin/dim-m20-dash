@@ -1,6 +1,6 @@
 # This Deep Robotics M20 (how it is set up)
 
-Written by `m20tool setup` (github.com/jeff-hykin/dim-m20-dash, `m20tool/`). `m20tool help` prints the short
+Written by `m20tool setup` (github.com/dimensionalOS/dim-m20-ctrl, `m20tool/`). `m20tool help` prints the short
 version. Login on every board: `user`, password `'` (a single apostrophe).
 
 ## Rules (read first)

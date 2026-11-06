@@ -77,7 +77,7 @@ stateDiagram-v2
 | Path (on AOS) | What |
 |---|---|
 | `~/readme/network_safety.md` | this file |
-| `/usr/local/libexec/m20-network-safety` | the whole tool, compiled (`deno compile`, no code cache): needs no Deno, so no Deno install or update can break it. Source: `m20tool/board_files/aos/network_safety_main.js` in github.com/jeff-hykin/dim-m20-dash |
+| `/usr/local/libexec/m20-network-safety` | the whole tool, compiled (`deno compile`, no code cache): needs no Deno, so no Deno install or update can break it. Source: `m20tool/board_files/aos/network_safety_main.js` in github.com/dimensionalOS/dim-m20-ctrl |
 | `~/readme/network_safety/config.json` | settings plus the saved mode; written by the tool |
 | `/etc/systemd/system/network-safety.service` | the service |
 | `host_start.sh` (vendor) | its last line, which ran the vendor's `loop_start_ap.sh`, is commented out on install |
@@ -131,7 +131,7 @@ Only two things are stable: being on the internet, or someone being connected. E
 
 ## Install
 
-`m20tool setup` (github.com/jeff-hykin/dim-m20-dash, `m20tool/`) does all of it, idempotently:
+`m20tool setup` (github.com/dimensionalOS/dim-m20-ctrl, `m20tool/`) does all of it, idempotently:
 
 1. The compiled tool to `/usr/local/libexec/m20-network-safety` (when its sha256 isn't this release's), this file to
    `~/readme/`, `network-safety.service` to `/etc/systemd/system/` (it sets `NETWORK_SAFETY_DIR` to

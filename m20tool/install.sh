@@ -1,11 +1,11 @@
 #!/bin/sh
-# Installs m20tool (github.com/jeff-hykin/dim-m20-dash, m20tool/): one prebuilt binary, no other dependencies.
-#   curl -fsSL https://raw.githubusercontent.com/jeff-hykin/dim-m20-dash/main/m20tool/install.sh | sh
+# Installs m20tool (github.com/dimensionalOS/dim-m20-ctrl, m20tool/): one prebuilt binary, no other dependencies.
+#   curl -fsSL https://raw.githubusercontent.com/dimensionalOS/dim-m20-ctrl/main/m20tool/install.sh | sh
 # Linux x86_64/aarch64 (glibc), macOS x86_64/arm64. Goes to /usr/local/bin (with sudo if needed), else ~/.local/bin;
 # M20TOOL_INSTALL_DIR picks the folder, M20TOOL_VERSION the release.
 set -e
 version="${M20TOOL_VERSION:-0.3.10}"
-repo="jeff-hykin/dim-m20-dash"
+repo="dimensionalOS/dim-m20-ctrl"
 
 case "$(uname -s)" in
     Linux) os="unknown-linux-gnu" ;;

@@ -43,7 +43,7 @@ export type BoardStep = {
 export const fileText = (path: string) => Deno.readTextFileSync(new URL(`./board_files/${path}`, import.meta.url))
 
 export const WRAPPER = `#!/bin/sh
-# m20 is m20tool now (github.com/jeff-hykin/dim-m20-dash, m20tool/); the old Python CLI, if there was one, is m20.python-bak
+# m20 is m20tool now (github.com/dimensionalOS/dim-m20-ctrl, m20tool/); the old Python CLI, if there was one, is m20.python-bak
 exec ${BOARD_BIN} "$@"
 `
 

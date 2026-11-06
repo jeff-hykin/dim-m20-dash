@@ -4,7 +4,7 @@ Set up and operate a Deep Robotics M20 (Lynx) robot dog: one Deno-compiled binar
 the M20 Ctrl repo but installs on its own:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jeff-hykin/dim-m20-dash/main/m20tool/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/dimensionalOS/dim-m20-ctrl/main/m20tool/install.sh | sh
 ```
 
 Linux x86_64 / aarch64 (glibc; the dog's boards are aarch64, glibc 2.31) and macOS x86_64 / arm64. It installs to
