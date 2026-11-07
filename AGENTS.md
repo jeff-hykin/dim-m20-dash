@@ -40,7 +40,7 @@ mcap, and a blueprint mode that watches and commands a running dimos blueprint t
 ## Try a change
 
 - `deno task test` (fake ssh, fake boards, a fake dimos gateway, and the drive loop against a stand-in zenoh client: no
-  robot needed). After a frontend change: `deno task build` (tsc + vite into `frontend/dist`) and commit `dist` too.
+  robot needed). After a frontend change: `deno task build` (deno check + vite into `frontend/dist`; packages are `npm:` imports in `frontend/deno.json`, no package.json) and commit `dist` too.
 - `deno task fake` → http://localhost:8788 with simulated boards; add `M20_DASH_DESKTOP_URL=http://127.0.0.1:5555` to
   use a running Desktop's dimos gateway (blueprint mode).
 - No blueprint to hand: `deno task fake-gateway` (a stand-in dimos gateway with an M20 blueprint, port 8790) and
