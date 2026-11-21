@@ -666,6 +666,7 @@ const ROBOT_STEPS = [
     "nos/chrony",
     "gos/rsdriver",
     "aos/old-camera",
+    "aos/rockchip-media",
     "aos/vendor-cpuset",
     "aos/ctrlmcu-hide-tailscale",
 ]

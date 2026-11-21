@@ -92,6 +92,10 @@ mkdir -p "$(dirname "$M20_TEST_ROOT$f")"; echo private > "$M20_TEST_ROOT$f"; ech
 `,
     udevadm: `#!/bin/sh\necho "W udevadm $*" >> $FAKE_LOG\n`,
     rmmod: `#!/bin/sh\necho "W rmmod $*" >> $FAKE_LOG\n`,
+    usermod: `#!/bin/sh
+echo "W usermod $*" >> $FAKE_LOG
+f=$M20_TEST_ROOT/etc/group; awk -F: -v OFS=: -v g="$2" -v u="$3" '$1 == g { $4 = $4 ? $4 "," u : u } 1' "$f" > "$f.new" && mv "$f.new" "$f"
+`,
     resolvectl: `#!/bin/sh\necho "W resolvectl $*" >> $FAKE_LOG\n`,
 }
 
@@ -124,6 +128,8 @@ function makeBoard(name: "GOS" | "AOS", dir: string): Board {
     }
     Deno.mkdirSync(board.state, { recursive: true })
     Deno.writeTextFileSync(`${root}/run/phc2sys-offset`, "-1\n")
+    Deno.mkdirSync(`${root}/etc`, { recursive: true })
+    Deno.writeTextFileSync(`${root}/etc/group`, "user:x:1000:\nvideo:x:44:\n")
     // the vendor's files as a fresh dog has them
     Deno.writeTextFileSync(
         `${root}/opt/robot/scripts/board_resources/wifi/host_start.sh`,
@@ -256,6 +262,7 @@ Deno.test({
                 [aos, "aos/chrony", () => ({})],
                 [gos, "gos/rsdriver", () => ({})],
                 [aos, "aos/old-camera", () => ({})],
+                [aos, "aos/rockchip-media", () => ({})],
                 [aos, "aos/vendor-cpuset", () => ({})],
                 [aos, "aos/ctrlmcu-hide-tailscale", () => ({})],
                 [gos, "gos/usb-ethernet", () => ({ onCable: false })],

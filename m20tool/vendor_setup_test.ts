@@ -163,6 +163,53 @@ Deno.test("vendor drop-ins (cpuset, hide-tailscale, ctrlmcu frames): installed w
     }
 })
 
+Deno.test("aos/rockchip-media: the udev rule, user in video, the 0600 devices retriggered to video 0660; the revert keeps the group", async () => {
+    const fake = fakeBoard()
+    try {
+        Deno.mkdirSync(`${fake.root}/dev/dma_heap`, { recursive: true })
+        const devices = ["/dev/mpp_service", "/dev/rga", "/dev/dma_heap/cma", "/dev/dma_heap/system"]
+        for (const path of devices) {
+            Deno.writeTextFileSync(`${fake.root}${path}`, "", { mode: 0o600 })
+        }
+        // the fake devices' own group stands in for video
+        const gid = Deno.statSync(`${fake.root}/dev/rga`).gid
+        Deno.mkdirSync(`${fake.root}/etc`)
+        Deno.writeTextFileSync(`${fake.root}/etc/group`, `user:x:1000:\nvideo:x:${gid}:pulse\n`)
+        const log = (tool: string) => `echo "W ${tool} $*" >> $FAKE_LOG`
+        Deno.writeTextFileSync(
+            `${fake.dir}/bin/udevadm`,
+            `#!/bin/sh\n${
+                log("udevadm")
+            }\n[ "$1" = trigger ] && { shift; shift; for d in "$@"; do chmod 660 "$M20_TEST_ROOT$d"; done; }\nexit 0\n`,
+            { mode: 0o755 },
+        )
+        Deno.writeTextFileSync(
+            `${fake.dir}/bin/usermod`,
+            `#!/bin/sh\n${
+                log("usermod")
+            }\nf=$M20_TEST_ROOT/etc/group; awk -F: -v OFS=: -v g="$2" -v u="$3" '$1 == g { $4 = $4 ? $4 "," u : u } 1' "$f" > "$f.new" && mv "$f.new" "$f"\n`,
+            { mode: 0o755 },
+        )
+        const { todos } = await roundTrip(fake, "aos/rockchip-media")
+        assertEquals(todos.length, 2 + devices.length, todos.join("\n"))
+        assertEquals(writes(fake), [
+            "W udevadm control --reload",
+            "W usermod -aG video user",
+            `W udevadm trigger --action=change ${devices.join(" ")}`,
+            "W udevadm settle",
+            "W udevadm control --reload",
+            `W udevadm trigger --action=change ${devices.join(" ")}`,
+            "W udevadm settle",
+        ])
+        assert(Deno.readTextFileSync(`${fake.root}/etc/group`).includes(`video:x:${gid}:pulse,user`))
+        for (const path of devices) {
+            assertEquals(Deno.statSync(`${fake.root}${path}`).mode! & 0o777, 0o660, path)
+        }
+    } finally {
+        Deno.removeSync(fake.dir, { recursive: true })
+    }
+})
+
 Deno.test("the shipped hide_tailscale.so is the one setup installs, byte for byte, and an aarch64 ELF", async () => {
     const fake = fakeBoard()
     try {

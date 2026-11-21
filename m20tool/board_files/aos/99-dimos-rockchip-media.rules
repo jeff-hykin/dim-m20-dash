@@ -1,0 +1,4 @@
+# dimos: Rockchip encoder/RGA/DMA heaps + cameras for the video group (dimos camera module runs as user)
+KERNEL=="mpp_service", GROUP="video", MODE="0660"
+KERNEL=="rga", GROUP="video", MODE="0660"
+SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660"

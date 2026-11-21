@@ -5,6 +5,7 @@ import {
     active,
     at,
     blockCurrent,
+    changedPaths,
     describe,
     enabled,
     exec,
@@ -1279,6 +1280,86 @@ const aosOldCamera = unitOff(
     "disable",
 )
 
+const MEDIA_RULES = () => [
+    file("/etc/udev/rules.d/99-dimos-rockchip-media.rules", "aos/99-dimos-rockchip-media.rules", 0o644),
+]
+/** the video group's gid and members, from /etc/group */
+function videoGroup(): { gid: number; members: string[] } | null {
+    const line = (readText("/etc/group") ?? "").split("\n").find((l) => l.startsWith("video:"))
+    const [, , gid, members] = line?.split(":") ?? []
+    return line ? { gid: Number(gid), members: (members ?? "").split(",").filter(Boolean) } : null
+}
+/** the encoder, RGA and DMA heap devices there are */
+function mediaDevices(): string[] {
+    let heaps: string[] = []
+    try {
+        heaps = [...Deno.readDirSync(at("/dev/dma_heap"))].map((entry) => `/dev/dma_heap/${entry.name}`).sort()
+    } catch {
+        // no DMA heaps
+    }
+    return ["/dev/mpp_service", "/dev/rga", ...heaps].filter(exists)
+}
+/** the devices not yet video-group 0660 */
+function closedMediaDevices(): string[] {
+    const gid = videoGroup()?.gid
+    return mediaDevices().filter((path) => {
+        const info = Deno.statSync(at(path))
+        return info.gid !== gid || (info.mode! & 0o777) !== 0o660
+    })
+}
+const MEDIA_LIVE = {
+    joinVideo: () => Promise.resolve(!videoGroup()?.members.includes("user")),
+    retrigger: () => Promise.resolve(closedMediaDevices().length > 0),
+}
+/** udev re-applies its rules to the media devices (no shell, so the dma_heap glob is listed here) */
+const retriggerMedia = (onlyIfRuleChanged = false): Action => ({
+    kind: "do",
+    text:
+        `udevadm trigger --action=change /dev/mpp_service /dev/rga /dev/dma_heap/* (those that are there); udevadm settle${
+            onlyIfRuleChanged ? " (only if the rule was removed)" : ""
+        }`,
+    run: async () => {
+        const devices = mediaDevices()
+        if (devices.length && (!onlyIfRuleChanged || changedPaths.some((path) => path.startsWith("/etc/udev/")))) {
+            const trigger = sys("udevadm", "trigger", "--action=change", ...devices)
+            await perform([trigger, sys("udevadm", "settle")], (line) => console.error(line))
+        }
+    },
+})
+// dimos's RockchipH264Cameras runs as user, and these devices are root-only 0600 by default
+const aosRockchipMedia: BoardStep = {
+    id: "aos/rockchip-media",
+    board: "AOS",
+    title:
+        "AOS: the hardware encoder, RGA and DMA heaps (/dev/mpp_service, /dev/rga, /dev/dma_heap/*) open to the video group, and user in it, for dimos's camera module",
+    root: true,
+    check: async () => ({
+        todos: [
+            ...filesDiffer(MEDIA_RULES()),
+            ...(videoGroup()?.members.includes("user") ? [] : ["user not in the video group"]),
+            ...closedMediaDevices().map((path) => `${path} not video-group 0660`),
+        ],
+        data: { live: await liveAnswers(MEDIA_LIVE) },
+    }),
+    actions: (p) => [
+        ...putAll(MEDIA_RULES()),
+        { kind: "exec", argv: ["udevadm", "control", "--reload"], ifChanged: /^\/etc\/udev\// },
+        onlyIf(p, "joinVideo", MEDIA_LIVE.joinVideo, "user is already in it", [
+            sys("usermod", "-aG", "video", "user"),
+        ]),
+        onlyIf(p, "retrigger", MEDIA_LIVE.retrigger, "they're already video-group 0660", [retriggerMedia()]),
+    ],
+    revert: {
+        check: () => Promise.resolve(MEDIA_RULES().filter((f) => exists(f.path)).map((f) => `${f.path} is there`)),
+        // user stays in the video group (the vendor's own groups are unknown here)
+        actions: () => [
+            unput(...MEDIA_RULES().map((f) => f.path)),
+            { kind: "exec", argv: ["udevadm", "control", "--reload"], ifChanged: /^\/etc\/udev\// },
+            retriggerMedia(true),
+        ],
+    },
+}
+
 /** dimos's old chrony clock sync out of chrony.conf (chrony.ts); chrony restarted only if it runs and that changed */
 function chrony(board: BoardName): BoardStep {
     const text = () => readText(CHRONY_CONF) ?? ""
@@ -1391,6 +1472,7 @@ export const STEPS: BoardStep[] = [
     chrony("AOS"),
     gosRsdriver,
     aosOldCamera,
+    aosRockchipMedia,
     aosVendorCpuset,
     aosCtrlmcuHideTailscale,
     aosCtrlmcuFrames,
