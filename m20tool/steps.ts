@@ -1283,9 +1283,9 @@ const aosOldCamera = unitOff(
 const MEDIA_RULES = () => [
     file("/etc/udev/rules.d/99-dimos-rockchip-media.rules", "aos/99-dimos-rockchip-media.rules", 0o644),
 ]
-/** the video group's gid and members, from /etc/group */
-function videoGroup(): { gid: number; members: string[] } | null {
-    const line = (readText("/etc/group") ?? "").split("\n").find((l) => l.startsWith("video:"))
+/** a group's gid and members, from /etc/group */
+function group(name: string): { gid: number; members: string[] } | null {
+    const line = (readText("/etc/group") ?? "").split("\n").find((l) => l.startsWith(`${name}:`))
     const [, , gid, members] = line?.split(":") ?? []
     return line ? { gid: Number(gid), members: (members ?? "").split(",").filter(Boolean) } : null
 }
@@ -1301,14 +1301,14 @@ function mediaDevices(): string[] {
 }
 /** the devices not yet video-group 0660 */
 function closedMediaDevices(): string[] {
-    const gid = videoGroup()?.gid
+    const gid = group("video")?.gid
     return mediaDevices().filter((path) => {
         const info = Deno.statSync(at(path))
         return info.gid !== gid || (info.mode! & 0o777) !== 0o660
     })
 }
 const MEDIA_LIVE = {
-    joinVideo: () => Promise.resolve(!videoGroup()?.members.includes("user")),
+    joinVideo: () => Promise.resolve(!group("video")?.members.includes("user")),
     retrigger: () => Promise.resolve(closedMediaDevices().length > 0),
 }
 /** udev re-applies its rules to the media devices (no shell, so the dma_heap glob is listed here) */
@@ -1336,7 +1336,7 @@ const aosRockchipMedia: BoardStep = {
     check: async () => ({
         todos: [
             ...filesDiffer(MEDIA_RULES()),
-            ...(videoGroup()?.members.includes("user") ? [] : ["user not in the video group"]),
+            ...(group("video")?.members.includes("user") ? [] : ["user not in the video group"]),
             ...closedMediaDevices().map((path) => `${path} not video-group 0660`),
         ],
         data: { live: await liveAnswers(MEDIA_LIVE) },
@@ -1358,6 +1358,61 @@ const aosRockchipMedia: BoardStep = {
             retriggerMedia(true),
         ],
     },
+}
+
+const HOST_UNITS = ["dimos-host", "dimos-host-router"]
+/** the drop-ins for the dimos Host units install_dimos_host.sh put on this board */
+const HOST_REALTIME_FILES = () =>
+    HOST_UNITS.filter((unit) => exists(`/etc/systemd/system/${unit}.service`)).map((unit) =>
+        file(`/etc/systemd/system/${unit}.service.d/realtime.conf`, "both/dimos-host-realtime.conf", 0o644)
+    )
+const inDialout = () => Promise.resolve(!group("dialout")?.members.includes("user"))
+// boards installed with install_dimos_host.sh's template before dimos 950c71b8b8: the controller refuses to run unless
+// its loops are SCHED_FIFO, and the camera opens the encoder through the video group
+function hostRealtime(board: BoardName): BoardStep {
+    const aos = board === "AOS"
+    return {
+        id: `${board.toLowerCase()}/dimos-host-realtime`,
+        board,
+        title:
+            `${board}: the dimos Host units (dimos-host, dimos-host-router) may run SCHED_FIFO (CAP_SYS_NICE, LimitRTPRIO=99) with the dialout and video groups (a realtime.conf drop-in${
+                aos ? "; user in dialout" : ""
+            }); the next Host restart picks it up, nothing restarted here`,
+        root: true,
+        check: async () => ({
+            todos: [
+                ...filesDiffer(HOST_REALTIME_FILES()),
+                ...(aos && (await inDialout()) ? ["user not in the dialout group"] : []),
+            ],
+            data: { live: aos ? await liveAnswers({ joinDialout: inDialout }) : {} },
+        }),
+        actions: (p) => [
+            ...putAll(HOST_REALTIME_FILES()),
+            daemonReload(),
+            ...(aos
+                ? [onlyIf(p, "joinDialout", inDialout, "user is already in it", [
+                    sys("usermod", "-aG", "dialout", "user"),
+                ])]
+                : []),
+            {
+                kind: "do",
+                text: "nothing restarted: the next dimos Host restart picks the drop-ins up",
+                run: () => console.error("dimos-host-realtime: the next dimos Host restart picks it up"),
+            },
+        ],
+        revert: {
+            check: () =>
+                Promise.resolve(
+                    HOST_UNITS.map((unit) => `/etc/systemd/system/${unit}.service.d/realtime.conf`).filter(exists)
+                        .map((path) => `${path} is there`),
+                ),
+            // user stays in dialout (the vendor's own groups are unknown here)
+            actions: () => [
+                unput(...HOST_UNITS.map((unit) => `/etc/systemd/system/${unit}.service.d/realtime.conf`)),
+                daemonReload(),
+            ],
+        },
+    }
 }
 
 /** dimos's old chrony clock sync out of chrony.conf (chrony.ts); chrony restarted only if it runs and that changed */
@@ -1473,6 +1528,8 @@ export const STEPS: BoardStep[] = [
     gosRsdriver,
     aosOldCamera,
     aosRockchipMedia,
+    hostRealtime("GOS"),
+    hostRealtime("AOS"),
     aosVendorCpuset,
     aosCtrlmcuHideTailscale,
     aosCtrlmcuFrames,

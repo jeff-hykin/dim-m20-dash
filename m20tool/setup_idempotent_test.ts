@@ -129,7 +129,9 @@ function makeBoard(name: "GOS" | "AOS", dir: string): Board {
     Deno.mkdirSync(board.state, { recursive: true })
     Deno.writeTextFileSync(`${root}/run/phc2sys-offset`, "-1\n")
     Deno.mkdirSync(`${root}/etc`, { recursive: true })
-    Deno.writeTextFileSync(`${root}/etc/group`, "user:x:1000:\nvideo:x:44:\n")
+    Deno.writeTextFileSync(`${root}/etc/group`, "user:x:1000:\ndialout:x:20:\nvideo:x:44:\n")
+    // a dimos Host installed with install_dimos_host.sh's old template
+    Deno.writeTextFileSync(`${root}/etc/systemd/system/dimos-host.service`, "[Service]\nUser=user\n")
     // the vendor's files as a fresh dog has them
     Deno.writeTextFileSync(
         `${root}/opt/robot/scripts/board_resources/wifi/host_start.sh`,
@@ -263,6 +265,8 @@ Deno.test({
                 [gos, "gos/rsdriver", () => ({})],
                 [aos, "aos/old-camera", () => ({})],
                 [aos, "aos/rockchip-media", () => ({})],
+                [gos, "gos/dimos-host-realtime", () => ({})],
+                [aos, "aos/dimos-host-realtime", () => ({})],
                 [aos, "aos/vendor-cpuset", () => ({})],
                 [aos, "aos/ctrlmcu-hide-tailscale", () => ({})],
                 [gos, "gos/usb-ethernet", () => ({ onCable: false })],

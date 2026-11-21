@@ -5,6 +5,15 @@
 import { assert, assertEquals, assertThrows } from "@std/assert"
 import { CHRONY_CONF, effectiveLines, nosChronyShell, withoutDimosClock } from "./chrony.ts"
 
+const exists = (path: string) => {
+    try {
+        Deno.statSync(path)
+        return true
+    } catch {
+        return false
+    }
+}
+
 const here = new URL(".", import.meta.url).pathname
 const MAIN = `${here}main.ts`
 const fixture = (board: string) => Deno.readTextFileSync(`${here}test_fixtures/chrony/${board}.conf`)
@@ -204,6 +213,46 @@ Deno.test("aos/rockchip-media: the udev rule, user in video, the 0600 devices re
         assert(Deno.readTextFileSync(`${fake.root}/etc/group`).includes(`video:x:${gid}:pulse,user`))
         for (const path of devices) {
             assertEquals(Deno.statSync(`${fake.root}${path}`).mode! & 0o777, 0o660, path)
+        }
+    } finally {
+        Deno.removeSync(fake.dir, { recursive: true })
+    }
+})
+
+Deno.test("dimos-host-realtime: a drop-in per dimos Host unit there, user in dialout on AOS, nothing restarted; the revert removes the drop-ins", async () => {
+    const fake = fakeBoard()
+    try {
+        Deno.mkdirSync(`${fake.root}/etc/systemd/system`, { recursive: true })
+        Deno.writeTextFileSync(`${fake.root}/etc/systemd/system/dimos-host.service`, "[Service]\nUser=user\n")
+        Deno.writeTextFileSync(`${fake.root}/etc/group`, "dialout:x:20:\nvideo:x:44:user\n")
+        Deno.writeTextFileSync(
+            `${fake.dir}/bin/usermod`,
+            `#!/bin/sh\necho "W usermod $*" >> $FAKE_LOG\nf=$M20_TEST_ROOT/etc/group; awk -F: -v OFS=: -v g="$2" -v u="$3" '$1 == g { $4 = $4 ? $4 "," u : u } 1' "$f" > "$f.new" && mv "$f.new" "$f"\n`,
+            { mode: 0o755 },
+        )
+        const { todos } = await roundTrip(fake, "aos/dimos-host-realtime")
+        assertEquals(todos, [
+            "/etc/systemd/system/dimos-host.service.d/realtime.conf missing or different",
+            "user not in the dialout group",
+        ])
+        assertEquals(writes(fake), [
+            "W systemctl daemon-reload ",
+            "W usermod -aG dialout user",
+            "W systemctl daemon-reload ",
+        ])
+        assert(Deno.readTextFileSync(`${fake.root}/etc/group`).includes("dialout:x:20:user"))
+        assert(!exists(`${fake.root}/etc/systemd/system/dimos-host-router.service.d`))
+        // and the drop-in, applied once more, is what the controller needs
+        await step(fake, "aos/dimos-host-realtime", "apply")
+        const dropin = Deno.readTextFileSync(`${fake.root}/etc/systemd/system/dimos-host.service.d/realtime.conf`)
+        for (
+            const line of [
+                "AmbientCapabilities=CAP_NET_RAW CAP_SYS_NICE",
+                "LimitRTPRIO=99",
+                "SupplementaryGroups=dialout video",
+            ]
+        ) {
+            assert(dropin.includes(line), line)
         }
     } finally {
         Deno.removeSync(fake.dir, { recursive: true })

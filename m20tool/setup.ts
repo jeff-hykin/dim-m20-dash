@@ -667,6 +667,8 @@ const ROBOT_STEPS = [
     "gos/rsdriver",
     "aos/old-camera",
     "aos/rockchip-media",
+    "gos/dimos-host-realtime",
+    "aos/dimos-host-realtime",
     "aos/vendor-cpuset",
     "aos/ctrlmcu-hide-tailscale",
 ]
