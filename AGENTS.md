@@ -59,4 +59,4 @@ mcap, and a blueprint mode that watches and commands a running dimos blueprint t
   (regular control mode, standing). `readiness()` says what's in the way; Enable driving (POST api/drive/enable) fixes
   it (`m20tool stand` in blueprint mode). Blueprint mode is the default whenever a blueprint run starts.
 - On a robot don't build there (no `nix build`, `deno install`): cross build, rsync, hot-load
-  ([edge compute](https://github.com/jeff-hykin/dimos-desktop-mirror/blob/main/docs/create-apps/edge-compute.md)).
+  ([edge compute](https://github.com/dimensionalOS/dimos-desktop-releases/blob/main/docs/create-apps/edge-compute.md)).
