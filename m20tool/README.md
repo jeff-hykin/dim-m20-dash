@@ -38,8 +38,8 @@ frame (address, port, JSON, header) and sends nothing. `status` and `battery` se
 A port of the Python `m20` CLI, keeping its sequences and gotchas: the robot resets its usage mode to regular (and the
 gait to Basic) on every sit->stand and on undock, so the mode is set after standing; the axis command's floats go out as
 `0.0` (basic_server drops `"X":0`); a gait sent during a mode reset is dropped, so it confirms Basic, then sends the
-gait again on a miss. On the boards `~/.local/bin/m20` is a wrapper that runs m20tool (the Python one is kept as
-`m20.python-bak`), so M20 Ctrl and the Controller's action buttons keep calling `m20 <command>`.
+gait again on a miss. On the boards it is `/usr/local/bin/m20tool`, which M20 Ctrl and the Controller's action buttons call; an install
+removes the old `~/.local/bin/m20` wrapper (any other `m20` there is left alone).
 
 ## setup
 
@@ -67,6 +67,11 @@ every step with the commands it would run.
    - Tailscale on GOS (`m20-gos`) and AOS (`m20-aos`): the latest arm64 tarball, then `tailscale up` prints a login
      link.
    - Wi-Fi on both bands (radio on, no saved network pinned to one band).
+   - GOS on all 8 cores: `isolcpus=4,5,6,7` blanked (same-length spaces, a backup kept) in the boot device tree that
+     `extlinux.conf`'s `fdt` names, from the next reboot (setup never reboots), and no `CPUAffinity` in Desktop's
+     drop-ins (one pinned all of dimos to the isolated cores, where it piled onto core 4).
+   - AOS's camera relay on big cores 6-7 (`m20-camera.service.d/big-cores.conf`): AOS keeps its `isolcpus` (the
+     vendor pins its lidar, IMU and SLAM there), and on the small cores the front camera couldn't hold 30 fps.
    - joins the Wi-Fi from step 1: saved with autoconnect off (network-safety alone decides), network-safety restarted
      into Wi-Fi mode, then it waits for wlan0 to be on it and pings over wlan0.
    - GOS's uplink through AOS's Wi-Fi (`aos-uplink`), once AOS has internet.
