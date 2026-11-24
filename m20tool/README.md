@@ -74,6 +74,14 @@ every step with the commands it would run.
      vendor pins its lidar, IMU and SLAM there), and on the small cores the front camera couldn't hold 30 fps.
    - joins the Wi-Fi from step 1: saved with autoconnect off (network-safety alone decides), network-safety restarted
      into Wi-Fi mode, then it waits for wlan0 to be on it and pings over wlan0.
+   - GOS's USB Wi-Fi on an RTL8851BU dongle (0bda:b851), onto the same network: the user-space driver from
+     [rtl8851bu_mac](https://github.com/jeff-hykin/rtl8851bu_mac), a static aarch64 binary that nix built and pushed to
+     the dimos nix cache (R2). `usb_wifi.ts` downloads the pinned build over plain HTTPS (no nix here) and checks its
+     hash; GOS gets `/usr/local/libexec/rtl8851bu/rtl8851bu`, `rtl8851bu.service` and a root-only
+     `/etc/rtl8851bu/config`. The link is `rtwlan0`, a fallback: only a default route at metric 4000 (GOS's kernel
+     has no policy routing), so only sockets bound to it use it (`curl --interface rtwlan0`) until eth0's default goes
+     away, and Tailscale's WireGuard UDP is dropped on it so Tailscale never prefers it. A new build:
+     `deno run -A scripts/push_prebuilt.ts` in rtl8851bu_mac prints the three pins for `usb_wifi.ts`.
    - GOS's uplink through AOS's Wi-Fi (`aos-uplink`), once AOS has internet.
    - m20tool itself on GOS and AOS (`/usr/local/bin/m20tool`, `~/.local/bin/m20`).
 4. Prints the dog's addresses and logins as an `~/.ssh/config` block.

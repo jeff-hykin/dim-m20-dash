@@ -32,6 +32,7 @@ import {
 } from "./remote.ts"
 import { boardBinary, networkSafetyBinary } from "./install.ts"
 import { denoForBoard, tailscaleForBoard } from "./downloads.ts"
+import { USB_WIFI_SHA256, usbWifiBinary } from "./usb_wifi.ts"
 import { redact, registerSecret } from "./scripts.ts"
 import { planLines } from "./board_step.ts"
 import type { Params } from "./board.ts"
@@ -501,6 +502,26 @@ function networkSafetyStep(dog: Dog): Step {
     }
 }
 
+/** GOS's RTL8851BU USB Wi-Fi driver onto the same network AOS joins (rtwlan0; nothing moves off eth0 unless bound to it) */
+export function usbWifiStep(dog: Dog, ssid: string, password: string): Step {
+    const id = "gos/usb-wifi"
+    const binary = needsUpload(
+        dog.gos,
+        id,
+        "not this build",
+        "the prebuilt rtl8851bu driver (static aarch64, from the dimos nix cache)",
+        usbWifiBinary,
+    )
+    const step = boardStepOf(
+        dog.gos,
+        id,
+        `GOS: USB Wi-Fi on the RTL8851BU dongle, joining "${ssid}" as rtwlan0 (a fallback: only a metric-4000 default, so eth0 stays the default; Tailscale kept off it)`,
+        () => ({ upload: binary.upload(), usbWifiSha256: USB_WIFI_SHA256, ssid, password }),
+        { before: binary.before, planExtra: binary.planExtra },
+    )
+    return withCheck(step, binary.checked)
+}
+
 async function sha256File(path: string): Promise<string> {
     const digest = await crypto.subtle.digest("SHA-256", await Deno.readFile(path))
     return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("")
@@ -827,6 +848,7 @@ async function stages(options: SetupOptions, ssid: string, password: string) {
         ),
         boardStepOf(dog.aos, "aos/camera-cores", "AOS: the camera relay (m20-camera) on big cores 6-7", () => ({})),
         ...(ssid ? wifiSteps(dog, ssid, password) : []),
+        ...(ssid ? [usbWifiStep(dog, ssid, password)] : []),
         ...gosUplinkSteps(dog),
     ]
     console.log(`\n== Phase 2 (over the direct cable)${dog.wired ? "" : `: you're on ${dog.how}, so checks only`}`)

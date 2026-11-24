@@ -19,6 +19,8 @@ export type Params = {
     upload?: string
     /** the compiled network-safety's sha256 (this release's) */
     networkSafetySha256?: string
+    /** the prebuilt rtl8851bu USB Wi-Fi driver's sha256 (the pinned build) */
+    usbWifiSha256?: string
     /** what the step's check found live (true = that guarded action is needed), so the plan can say what will run */
     live?: Record<string, boolean>
     /** AOS has internet over wlan0 (GOS's uplink through it is safe) */

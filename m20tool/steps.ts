@@ -714,6 +714,71 @@ const networkSafety: BoardStep = {
     ],
 }
 
+/** the RTL8851BU USB Wi-Fi driver (a static binary, from the R2 nix cache), its unit and its root-only config */
+export const USB_WIFI_BIN = "/usr/local/libexec/rtl8851bu/rtl8851bu"
+const USB_WIFI_CONFIG = "/etc/rtl8851bu/config"
+const USB_WIFI_FILES = () => [file("/etc/systemd/system/rtl8851bu.service", "gos/rtl8851bu.service", 0o644)]
+const usbWifiConfig = (p: Params) => `ssid=${p.ssid}\npassword=${p.password ?? ""}\n`
+
+/** The dongle's link comes up as rtwlan0 with routes only at metric 4000, so nothing that isn't bound to it moves off
+ * eth0. Restarted only when the binary, unit or config changed (a restart drops rtwlan0 for ~15 s, nothing else). */
+const usbWifi: BoardStep = {
+    id: "gos/usb-wifi",
+    board: "GOS",
+    title: "GOS: USB Wi-Fi on the RTL8851BU dongle (rtl8851bu.service -> rtwlan0, a fallback: only a metric-4000 default, Tailscale kept off it)",
+    root: true,
+    check: async (p) => {
+        const changed = [
+            ...((await sha256(USB_WIFI_BIN)) === p.usbWifiSha256 ? [] : [`${USB_WIFI_BIN} missing or not this build`]),
+            ...filesDiffer(USB_WIFI_FILES()),
+            ...(sameFile(USB_WIFI_CONFIG, usbWifiConfig(p)) ? [] : [`${USB_WIFI_CONFIG} missing or for another network`]),
+        ]
+        return {
+            todos: [
+                ...changed,
+                ...(await notEnabled("rtl8851bu.service")),
+                ...((await active("rtl8851bu.service")) ? [] : ["rtl8851bu.service not running"]),
+            ],
+            data: { live: { restart: changed.length > 0 } },
+        }
+    },
+    actions: (p) => [
+        {
+            kind: "do",
+            text: `(only when it differs) install the uploaded rtl8851bu as ${USB_WIFI_BIN} (755); remove the upload`,
+            run: () => {
+                if (p.upload) {
+                    Deno.mkdirSync(at("/usr/local/libexec/rtl8851bu"), { recursive: true })
+                    put(USB_WIFI_BIN, Deno.readFileSync(at(p.upload)), 0o755)
+                    Deno.removeSync(at(p.upload))
+                }
+            },
+        },
+        ...putAll(USB_WIFI_FILES()),
+        {
+            kind: "do",
+            text: `${USB_WIFI_CONFIG} (600, root only): ssid=${p.ssid} password=${MASK}`,
+            run: () => {
+                Deno.mkdirSync(at("/etc/rtl8851bu"), { recursive: true, mode: 0o700 })
+                put(USB_WIFI_CONFIG, usbWifiConfig(p), 0o600)
+            },
+        },
+        daemonReload(),
+        sys("systemctl", "enable", "rtl8851bu.service"),
+        {
+            kind: "do",
+            text: "systemctl restart rtl8851bu.service if anything above changed, else start it if it isn't running",
+            run: async () => {
+                if (p.live?.restart) {
+                    await exec(["systemctl", "restart", "rtl8851bu.service"])
+                } else if (!(await active("rtl8851bu.service"))) {
+                    await exec(["systemctl", "start", "rtl8851bu.service"])
+                }
+            },
+        },
+    ],
+}
+
 const DDS_RULES = [["INPUT", "-i"], ["OUTPUT", "-o"], ["FORWARD", "-o"]]
 const FIREWALL_FILES = () => [
     file("/usr/local/bin/office-nat", "aos/office-nat", 0o755),
@@ -1103,6 +1168,7 @@ export const STEPS: BoardStep[] = [
     gosAllCores,
     aosCameraCores,
     wifi,
+    usbWifi,
     aosUplink,
     dropRoute,
     selfInstall("GOS"),
