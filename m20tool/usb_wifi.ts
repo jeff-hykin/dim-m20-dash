@@ -81,13 +81,19 @@ export async function usbWifiBinary(): Promise<string> {
     const hash = USB_WIFI_STORE_PATH.split("/").pop()!.slice(0, 32)
     const response = await fetch(`${NIX_CACHE}/${hash}.narinfo`)
     if (!response.ok) {
-        throw new Error(`the USB Wi-Fi driver isn't in the nix cache (${NIX_CACHE}/${hash}.narinfo: HTTP ${response.status})`)
+        throw new Error(
+            `the USB Wi-Fi driver isn't in the nix cache (${NIX_CACHE}/${hash}.narinfo: HTTP ${response.status})`,
+        )
     }
     const info = Object.fromEntries(
-        (await response.text()).split("\n").filter((line) => line.includes(": ")).map((line) => line.split(/: (.*)/s).slice(0, 2)),
+        (await response.text()).split("\n").filter((line) => line.includes(": ")).map((line) =>
+            line.split(/: (.*)/s).slice(0, 2)
+        ),
     )
     if (info.Compression && info.Compression !== "none") {
-        throw new Error(`the cached USB Wi-Fi driver is ${info.Compression}-compressed; m20tool reads only uncompressed NARs`)
+        throw new Error(
+            `the cached USB Wi-Fi driver is ${info.Compression}-compressed; m20tool reads only uncompressed NARs`,
+        )
     }
     const narPath = await download(`${NIX_CACHE}/${info.URL}`, `rtl8851bu-${hash}.nar`)
     const nar = await Deno.readFile(narPath)

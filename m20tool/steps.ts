@@ -725,13 +725,16 @@ const usbWifiConfig = (p: Params) => `ssid=${p.ssid}\npassword=${p.password ?? "
 const usbWifi: BoardStep = {
     id: "gos/usb-wifi",
     board: "GOS",
-    title: "GOS: USB Wi-Fi on the RTL8851BU dongle (rtl8851bu.service -> rtwlan0, a fallback: only a metric-4000 default, Tailscale kept off it)",
+    title:
+        "GOS: USB Wi-Fi on the RTL8851BU dongle (rtl8851bu.service -> rtwlan0, a fallback: only a metric-4000 default, Tailscale kept off it)",
     root: true,
     check: async (p) => {
         const changed = [
             ...((await sha256(USB_WIFI_BIN)) === p.usbWifiSha256 ? [] : [`${USB_WIFI_BIN} missing or not this build`]),
             ...filesDiffer(USB_WIFI_FILES()),
-            ...(sameFile(USB_WIFI_CONFIG, usbWifiConfig(p)) ? [] : [`${USB_WIFI_CONFIG} missing or for another network`]),
+            ...(sameFile(USB_WIFI_CONFIG, usbWifiConfig(p))
+                ? []
+                : [`${USB_WIFI_CONFIG} missing or for another network`]),
         ]
         return {
             todos: [
