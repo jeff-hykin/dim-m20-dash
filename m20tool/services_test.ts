@@ -243,13 +243,23 @@ if [ "$TS_ONLINE" = 1 ]; then echo '{"BackendState":"Running","Self":{"Online":t
 `,
 }
 
-/** the distinct state transitions network-safety logs in `seconds` */
+const statesOf = (text: string) =>
+    text.split("\n").filter((l) => l.includes("state: ")).map((l) => l.slice(l.indexOf("state: ")))
+        .filter((l, i, all) => l !== all[i - 1])
+
+/** The distinct state transitions network-safety logs: it runs until `until` holds for what it printed (then it's
+ * stopped), or `seconds` at most. Stopping on a condition, not a fixed time, keeps a loaded machine from missing a
+ * transition (a fixed 8 s once caught only 2 of 3 under the full suite). */
 async function networkSafetyStates(
     variant: string[],
     savedMode: string,
     online: boolean,
     seconds: number,
-    options: { connectedTo?: string; full?: (text: string, events: string) => void } = {},
+    options: {
+        connectedTo?: string
+        full?: (text: string, events: string) => void
+        until?: (text: string, states: string[]) => boolean
+    } = {},
 ) {
     const dir = Deno.makeTempDirSync({ prefix: "m20ns-" })
     try {
@@ -298,9 +308,30 @@ async function networkSafetyStates(
             stdout: "piped",
             stderr: "piped",
         }).spawn()
-        setTimeout(() => child.kill("SIGKILL"), seconds * 1000)
-        const out = await child.output()
-        const text = new TextDecoder().decode(out.stdout) + new TextDecoder().decode(out.stderr)
+        let text = ""
+        let stopped = false
+        const stop = () => {
+            if (!stopped) {
+                stopped = true
+                try {
+                    child.kill("SIGKILL")
+                } catch {
+                    // already exited
+                }
+            }
+        }
+        const deadline = setTimeout(stop, seconds * 1000)
+        const pump = async (stream: ReadableStream<Uint8Array>) => {
+            const decoder = new TextDecoder()
+            for await (const chunk of stream) {
+                text += decoder.decode(chunk, { stream: true })
+                if (options.until?.(text, statesOf(text))) {
+                    stop()
+                }
+            }
+        }
+        await Promise.all([pump(child.stdout), pump(child.stderr), child.status])
+        clearTimeout(deadline)
         let events = ""
         try {
             events = Deno.readTextFileSync(`${dir}/state/events`)
@@ -308,8 +339,7 @@ async function networkSafetyStates(
             // nothing changed
         }
         options.full?.(text, events)
-        return text.split("\n").filter((l) => l.includes("state: ")).map((l) => l.slice(l.indexOf("state: ")))
-            .filter((l, i, all) => l !== all[i - 1])
+        return statesOf(text)
     } finally {
         Deno.removeSync(dir, { recursive: true })
     }
@@ -334,21 +364,25 @@ for (
     ] as const
 ) {
     Deno.test(`network-safety (${label}): the new script${hasCompiled ? " and the compiled tool" : ""} reach the old script's states`, async () => {
+        // each run stops once it has made the 3 transitions compared below (60 s at most)
+        const threeStates = { until: (_text: string, states: string[]) => states.length >= 3 }
         const old = await networkSafetyStates(
             [Deno.execPath(), "run", "-A", `${OLD}/network_safety_main.js`, "run"],
             savedMode,
             online,
-            8,
+            60,
+            threeStates,
         )
         const now = await networkSafetyStates(
             [Deno.execPath(), "run", "-A", `${NEW}/aos/network_safety_main.js`, "run"],
             savedMode,
             online,
-            8,
+            60,
+            threeStates,
         )
         const variants = [now]
         if (hasCompiled) {
-            variants.push(await networkSafetyStates([compiledNs, "run"], savedMode, online, 8))
+            variants.push(await networkSafetyStates([compiledNs, "run"], savedMode, online, 60, threeStates))
         }
         assert(old.length >= 3, old.join("\n"))
         for (const states of variants) {
@@ -362,8 +396,10 @@ for (
 Deno.test("network-safety run --dry-run (the shadow): decides like the real loop, changes nothing", async () => {
     const script = `${NEW}/aos/network_safety_main.js`
     // steady state: on a Wi-Fi network with internet -> the same states as the real loop
-    const real = await networkSafetyStates([Deno.execPath(), "run", "-A", script, "run"], "wifiInternet", true, 10, {
+    // on a network it keeps, both runs reach Boot -> Soft and stay there: those 2 states are what's compared
+    const real = await networkSafetyStates([Deno.execPath(), "run", "-A", script, "run"], "wifiInternet", true, 60, {
         connectedTo: "OpenNet",
+        until: (_text, states) => states.length >= 2,
     })
     let shadowText = ""
     let shadowEvents = ""
@@ -371,10 +407,16 @@ Deno.test("network-safety run --dry-run (the shadow): decides like the real loop
         [Deno.execPath(), "run", "-A", script, "run", "--dry-run"],
         "wifiInternet",
         true,
-        10,
-        { connectedTo: "OpenNet", full: (text, events) => ((shadowText = text), (shadowEvents = events)) },
+        60,
+        {
+            connectedTo: "OpenNet",
+            full: (text, events) => ((shadowText = text), (shadowEvents = events)),
+            // the shadow stops at Soft (it changes nothing, so it never sees itself join): the 2 states compared
+            until: (text, states) =>
+                states.length >= 2 && text.includes('input wlan: {"connected":true,"connection":"OpenNet"}'),
+        },
     )
-    // Boot -> Soft (kept the network it was on) -> Hard, in both
+    // Boot -> Soft (kept the network it was on), in both
     assert(real.length >= 2, real.join("\n"))
     const n = Math.min(real.length, shadow.length)
     assertEquals(shadow.slice(0, n), real.slice(0, n))
@@ -383,8 +425,9 @@ Deno.test("network-safety run --dry-run (the shadow): decides like the real loop
     // in AP mode it would start the hotspot: logged, not done
     let apText = ""
     let apEvents = ""
-    await networkSafetyStates([Deno.execPath(), "run", "-A", script, "run", "--dry-run"], "ap", true, 3, {
+    await networkSafetyStates([Deno.execPath(), "run", "-A", script, "run", "--dry-run"], "ap", true, 30, {
         full: (text, events) => ((apText = text), (apEvents = events)),
+        until: (text) => /WOULD run: \S*ap_start/.test(text) && text.includes("WOULD save config"),
     })
     assertEquals(apEvents, "")
     assert(/WOULD run: \S*ap_start/.test(apText), apText)

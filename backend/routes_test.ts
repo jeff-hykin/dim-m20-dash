@@ -85,7 +85,20 @@ Deno.test("M20 Ctrl end to end: fake boards, blueprint mode, motion, direct mode
         assertEquals(gateway.calls, ['m20connection.stop_movement {"args":[],"kwargs":{}}'])
         assertEquals((await call("POST", "api/motion", { action: "backflip" })).status, 400)
 
-        await new Promise((resolve) => setTimeout(resolve, 2500))
+        // wait for what is checked below (AOS's health comes every HEALTH_PERIOD_S), not a fixed time
+        const wanted = [
+            "/boards/gos/stats",
+            "/boards/aos/stats",
+            "/boards/nos/stats",
+            "/blueprint/odom",
+            "/robot_action",
+            "/logs",
+            "log:health:aos",
+        ]
+        await until(async () => {
+            const seen: string[] = (await call("GET", "api/record")).json.seen ?? []
+            return wanted.every((w) => seen.includes(w)) && seen.some((s) => s.startsWith("log:app_log:"))
+        }, 30000)
         const stopped = (await call("POST", "api/record/stop")).json
         assertEquals(stopped.stopped, true)
         const messages = readMcap(Deno.readFileSync(stopped.path))

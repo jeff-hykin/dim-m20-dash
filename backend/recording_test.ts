@@ -47,7 +47,17 @@ Deno.test("a recording with options: raw live topics, groups, label, folder, spl
         startRecording(dir, {}, chosen)
         record("/boards/gos/stats", { cpu: 1 })
         record("/robot/basic", { BasicStatus: { MotionState: 1 } })
-        await new Promise((resolve) => setTimeout(resolve, 2500))
+        // as soon as the camera's first frame is written (the tap is up): still too early for a measured rate
+        const start = Date.now()
+        while (
+            ((recordingStatus() as { streams?: Record<string, { written: number }> }).streams?.front_camera?.written ??
+                0) === 0
+        ) {
+            if (Date.now() - start > 30000) {
+                throw new Error("no camera frame written within 30 s")
+            }
+            await new Promise((resolve) => setTimeout(resolve, 50))
+        }
         const status = recordingStatus() as {
             streams: Record<string, { written: number; received: number }>
             tap: { state: string }
@@ -59,6 +69,14 @@ Deno.test("a recording with options: raw live topics, groups, label, folder, spl
         assertEquals(space.rateSource, "options", "too early to have measured: the options' estimate")
         assert(status.streams.front_camera.written > 0 && status.streams.front_camera.received > 0)
         assertEquals(status.streams.boards, undefined, "boards unticked")
+        // then until the 1 MB split has made a second part (the early checks above don't wait for that)
+        const splitStart = Date.now()
+        while (((recordingStatus() as { files?: string[] }).files?.length ?? 0) < 2) {
+            if (Date.now() - splitStart > 30000) {
+                throw new Error("the recording didn't split within 30 s")
+            }
+            await new Promise((resolve) => setTimeout(resolve, 50))
+        }
         const stopped = stopRecording() as { files: string[] }
         assert(stopped.files.length >= 2, `split into parts: ${stopped.files}`)
         assert(stopped.files.every((f) => f.startsWith("tests/") && f.includes("_hallway")))

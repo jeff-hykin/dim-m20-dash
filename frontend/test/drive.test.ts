@@ -32,6 +32,16 @@ function fakeLive() {
 }
 const decode = (put: Put) => JSON.parse(new TextDecoder().decode(put.bytes))
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+/** waits for `check` (positive waits only: a fixed sleep there flakes on a loaded machine) */
+async function until(check: () => boolean, timeoutMs = 10000) {
+    const start = Date.now()
+    while (!check()) {
+        if (Date.now() - start > timeoutMs) {
+            throw new Error("timed out")
+        }
+        await sleep(20)
+    }
+}
 const KEY = "dimos/tele_cmd_vel/geometry_msgs.Twist"
 
 Deno.test("idle: no publisher, nothing sent; held: Twists with a deadman; release: zeros, then quiet", async () => {
@@ -41,14 +51,13 @@ Deno.test("idle: no publisher, nothing sent; held: Twists with a deadman; releas
     await sleep(200)
     assertEquals(puts.length, 0, "nothing while idle")
     drive.setAxes("keys", { forward: 1 })
-    await sleep(260)
-    assert(puts.length >= 4)
+    await until(() => puts.length >= 4)
     assertEquals(decode(puts.at(-1)!).linear.x, 0.5)
     assertEquals(deadmen, [KEY])
     drive.setAxes("keys", {})
     const atRelease = puts.length
     assertEquals(decode(puts[atRelease - 1]).linear.x, 0, "the release is heard at once")
-    await sleep(1200)
+    await until(() => cleared.length > 0)
     assert(puts.slice(atRelease).every((put) => decode(put).linear.x === 0))
     assertEquals(cleared, [KEY])
     const quiet = puts.length

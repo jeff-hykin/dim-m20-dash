@@ -72,6 +72,8 @@ type Active = {
     options: RecordOptions
     /** per group: messages written */
     written: Record<string, number>
+    /** what the file holds so far: each topic, and each /logs event as "log:<type>:<board>" (callers can wait on it) */
+    seen: Set<string>
     /** per group ("other": /logs, /robot_action): bytes written, for the next recording's estimate */
     groupBytes: Record<string, number>
     /** the measured write rate (bytes/s, smoothed) and the sample it was last updated from */
@@ -103,6 +105,11 @@ export function record(topic: string, message: unknown, atMs = Date.now()) {
     }
     if (group) {
         active.written[group] = (active.written[group] ?? 0) + 1
+    }
+    active.seen.add(topic)
+    if (topic === "/logs") {
+        const event = message as { type?: string; board?: string }
+        active.seen.add(`log:${event.type ?? ""}:${event.board ?? ""}`)
     }
     splitIfDue()
     let channel = active.channels.get(topic)
@@ -136,6 +143,7 @@ const tap = new Tap((key, timeNs, payload) => {
     }
     splitIfDue()
     const topic = streamName(key)
+    active.seen.add(topic)
     let channel = active.channels.get(topic)
     if (!channel) {
         channel = active.writer.rawChannel(topic, "lcm", {
@@ -300,6 +308,7 @@ export function recordingStatus(options?: RecordOptions) {
         bytes: active.doneBytes + active.writer.bytes,
         partBytes: active.writer.bytes,
         messages: active.doneMessages + active.writer.messages,
+        seen: [...active.seen],
         dropped: Object.values(streams).reduce((sum, s) => sum + s.dropped, 0),
         freeBytes,
         bytesPerSecond: active.rate,
@@ -340,6 +349,7 @@ export function startRecording(root = recordingsDir(), context: Json = {}, optio
         channels: new Map(),
         options,
         written: {},
+        seen: new Set(),
         groupBytes: {},
         rate: null,
         rateSample: { at: now, bytes: 0 },

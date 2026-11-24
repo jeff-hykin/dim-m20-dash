@@ -95,7 +95,11 @@ Deno.test("against a stand-in basic_server: it only ever sends heartbeats, and r
     })()
     const robot = new Robot()
     robot.start("127.0.0.1", port, false)
-    await new Promise((resolve) => setTimeout(resolve, 1200))
+    // until two heartbeats went out and a status came back (not a fixed time: a loaded machine is slower)
+    const start = Date.now()
+    while (!(received.length >= 2 && robot.state.basic?.hardEstop === true) && Date.now() - start < 15000) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+    }
     robot.stop()
     server.close()
     await serving.catch(() => {})
