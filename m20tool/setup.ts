@@ -39,6 +39,7 @@ import { planLines, revertPlanLines } from "./board_step.ts"
 import type { Params } from "./board.ts"
 import { stepById } from "./steps.ts"
 import { CHRONY_CONF, nosChronyShell } from "./chrony.ts"
+import { nosHostShell } from "./dimos_host.ts"
 
 export type SetupOptions = {
     dryRun: boolean
@@ -48,7 +49,15 @@ export type SetupOptions = {
     gos?: string
     aos?: string
     laptopIface?: string
-}
+} & HostOptions
+
+/** the dimos Host steps' parameters (main.ts's --dimos-checkout, --zenoh-wheel, --host-* flags) */
+export type HostOptions = Pick<Params, "dimosCheckout" | "zenohWheel" | "hostPlacement">
+const hostParams = (options: HostOptions): Params => ({
+    dimosCheckout: options.dimosCheckout,
+    zenohWheel: options.zenohWheel,
+    hostPlacement: options.hostPlacement,
+})
 
 type Check = { done: boolean; detail: string; skip?: boolean }
 export type Step = {
@@ -300,7 +309,12 @@ function boardStepOf(
         revert,
         check: async () => {
             const result = await boardStep(board, id, "check", params())
-            live = (result.data as { live?: Record<string, boolean> } | undefined)?.live
+            const data = result.data as { live?: Record<string, boolean>; missing?: string } | undefined
+            live = data?.live
+            // what it builds on isn't there (no dimos checkout, nothing staged yet): skipped, not failed
+            if (data?.missing) {
+                return { done: true, skip: true, detail: data.missing }
+            }
             return { done: !result.todos.length, detail: result.todos.join("; ") }
         },
         plan: () => [
@@ -607,24 +621,28 @@ function gosUplinkSteps(dog: Dog): Step[] {
 
 // ---------------------------------------------------------------------------------------------------- the robot's own (vendor) setup
 
-/** NOS has no m20tool: chrony.ts's edit in plain sh over ssh (root through sudo, its password on stdin) */
+/** a NOS shell command over ssh (root through sudo, its password on stdin): its output, or null when unreachable */
+async function onNos(nos: Board, command: string, root: boolean, timeoutSeconds = 60): Promise<string | null> {
+    nos.password = !(await keyWorks(nos))
+    const result = await run(
+        nos,
+        root ? `sudo -S -p '' sh -c '${command.replaceAll("'", "'\\''")}'` : command,
+        { stdinText: root ? `${BOARD_PASSWORD}\n` : undefined, timeoutSeconds },
+    )
+    if (result.code === 255) {
+        return null
+    }
+    if (result.code !== 0) {
+        throw new Error(`NOS: ${result.stderr || result.stdout || `exit ${result.code}`}`)
+    }
+    return result.stdout
+}
+
+/** NOS has no m20tool: chrony.ts's edit in plain sh over ssh */
 function nosChronyStep(nos: Board): Step {
     const sh = async (mode: Parameters<typeof nosChronyShell>[0]) => {
-        nos.password = !(await keyWorks(nos))
-        const command = nosChronyShell(mode)
-        const root = mode === "apply" || mode === "revert"
-        const result = await run(
-            nos,
-            root ? `sudo -S -p '' sh -c '${command.replaceAll("'", "'\\''")}'` : command,
-            { stdinText: root ? `${BOARD_PASSWORD}\n` : undefined, timeoutSeconds: 60 },
-        )
-        if (result.code === 255) {
-            return "unreachable"
-        }
-        if (result.code !== 0) {
-            throw new Error(`NOS: ${result.stderr || result.stdout || `exit ${result.code}`}`)
-        }
-        return result.stdout.includes("todo") ? "todo" : "done"
+        const out = await onNos(nos, nosChronyShell(mode), mode === "apply" || mode === "revert")
+        return out === null ? "unreachable" : out.includes("todo") ? "todo" : "done"
     }
     const step = (title: string, check: "check" | "revert-check", apply: "apply" | "revert", todo: string): Step => ({
         title,
@@ -657,6 +675,93 @@ function nosChronyStep(nos: Board): Step {
     }
 }
 
+/** NOS's dimos Host (dimos_host.ts nosHostShell): dimos-host in vendor mode, dimos-host-router in rust mode */
+function nosHostStep(nos: Board, params: Params): Step {
+    const step = (title: string, check: "check" | "revert-check", apply: "apply" | "revert"): Step => ({
+        title,
+        where: "NOS",
+        check: async () => {
+            const out = await onNos(nos, nosHostShell(check, params), false)
+            if (out === null) {
+                return { done: true, skip: true, detail: `NOS (${describe(nos)}) isn't reachable over ssh` }
+            }
+            const lines = out.split("\n")
+            const missing = lines.find((line) => line.startsWith("missing "))
+            if (missing) {
+                return { done: true, skip: true, detail: missing.slice(8) }
+            }
+            const todos = lines.filter((line) => line.startsWith("todo ")).map((line) => line.slice(5))
+            return { done: !todos.length, detail: todos.join("; ") }
+        },
+        plan: () => [
+            `ssh ${describe(nos)}, as root (sudo), sh -c:`,
+            ...nosHostShell(apply, params).split("\n").map((l) => `  | ${l}`),
+        ],
+        apply: async () => {
+            await onNos(nos, nosHostShell(apply, params), true)
+        },
+    })
+    return {
+        ...step(
+            "NOS: its dimos Host (dimos-host on :7448 beside the drdds bridge in vendor mode, dimos-host-router as the robot's :7447 router in rust mode; NOS gets no m20tool, so plain sh), restarted when its unit or the staged revision changed",
+            "check",
+            "apply",
+        ),
+        revert: step("undo: NOS's dimos Host units disabled, stopped and removed", "revert-check", "revert"),
+    }
+}
+
+/** GOS's key on AOS (a board step) and NOS (plain shell), so GOS can rsync there */
+function trustGos(dog: Dog): { plan: () => string[]; run: () => Promise<void> } {
+    const keyCommand = (key: string) =>
+        `umask 077; mkdir -p ~/.ssh; grep -qxF '${key}' ~/.ssh/authorized_keys 2>/dev/null || echo '${key}' >> ~/.ssh/authorized_keys`
+    return {
+        plan: () => [
+            "first, GOS's own key trusted by AOS and NOS: board-step gos/user-key (ssh-keygen if it has none), aos/trust-gos (its key in AOS's ~/.ssh/authorized_keys), and on NOS over ssh:",
+            `  | ${keyCommand("<GOS's key>")}`,
+        ],
+        run: async () => {
+            let key = (await boardStep(dog.gos, "gos/user-key", "check", {})).data as { gosKey?: string } | undefined
+            if (!key?.gosKey) {
+                await boardStep(dog.gos, "gos/user-key", "apply", {})
+                key = (await boardStep(dog.gos, "gos/user-key", "check", {})).data as { gosKey?: string }
+            }
+            const gosKey = key?.gosKey
+            if (!gosKey) {
+                throw new Error("GOS has no ssh key")
+            }
+            if ((await boardStep(dog.aos, "aos/trust-gos", "check", { gosKey })).todos.length) {
+                await boardStep(dog.aos, "aos/trust-gos", "apply", { gosKey })
+            }
+            if ((await onNos(dog.nos, keyCommand(gosKey), false)) === null) {
+                throw new Error(`NOS (${describe(dog.nos)}) isn't reachable over ssh`)
+            }
+        },
+    }
+}
+
+/** the dimos Hosts, as dimos's install_dimos_host.sh set them up: stage on GOS, copy to AOS / NOS, a Host unit on each */
+function dimosHostSteps(dog: Dog, params: Params): Step[] {
+    const trust = trustGos(dog)
+    return [
+        boardStepOf(dog.gos, "gos/dimos-host-stage", stepById("gos/dimos-host-stage")!.title, () => params),
+        boardStepOf(dog.gos, "gos/dimos-host-sync", stepById("gos/dimos-host-sync")!.title, () => params, {
+            before: trust.run,
+            planExtra: trust.plan,
+        }),
+        boardStepOf(dog.gos, "gos/dimos-host", stepById("gos/dimos-host")!.title, () => params),
+        boardStepOf(dog.aos, "aos/dimos-host", stepById("aos/dimos-host")!.title, () => params),
+        nosHostStep(dog.nos, params),
+    ]
+}
+const DIMOS_HOST_STEPS = [
+    "gos/dimos-host-stage",
+    "gos/dimos-host-sync",
+    "gos/dimos-host",
+    "aos/dimos-host",
+    "nos/dimos-host",
+]
+
 const boardOf = (dog: Dog, id: string) => id.startsWith("gos/") ? dog.gos : id.startsWith("aos/") ? dog.aos : dog.nos
 
 /** the robot-level steps setup runs (vendor units and files; no networking), in order */
@@ -678,11 +783,19 @@ export const SETUP_STEPS: { id: string; optIn?: boolean }[] = [
     { id: "aos/ctrlmcu-frames", optIn: true },
     { id: "gos/all-cores" },
     { id: "aos/camera-cores" },
+    ...DIMOS_HOST_STEPS.map((id) => ({ id })),
 ]
 export const setupStepTitle = (id: string) =>
-    id === "nos/chrony" ? `NOS: dimos's old chrony clock sync out of ${CHRONY_CONF}` : stepById(id)?.title ?? id
+    id === "nos/chrony"
+        ? `NOS: dimos's old chrony clock sync out of ${CHRONY_CONF}`
+        : id === "nos/dimos-host"
+        ? "NOS: its dimos Host (dimos-host in vendor mode, dimos-host-router, the robot's :7447 router, in rust mode)"
+        : stepById(id)?.title ?? id
 
-function namedStep(dog: Dog, id: string): Step {
+function namedStep(dog: Dog, id: string, params: Params = {}): Step {
+    if (DIMOS_HOST_STEPS.includes(id)) {
+        return dimosHostSteps(dog, params)[DIMOS_HOST_STEPS.indexOf(id)]
+    }
     return id === "nos/chrony"
         ? nosChronyStep(dog.nos)
         : boardStepOf(boardOf(dog, id), id, stepById(id)!.title, () => ({}))
@@ -691,7 +804,7 @@ function namedStep(dog: Dog, id: string): Step {
 /** `m20tool setup-step <id> [--revert]`: one step (or its undo), checked first like setup; no id lists them */
 export async function setupStep(
     id: string | undefined,
-    options: Pick<SetupOptions, "gos" | "aos" | "dryRun"> & { revert: boolean },
+    options: Pick<SetupOptions, "gos" | "aos" | "dryRun"> & HostOptions & { revert: boolean },
 ): Promise<number> {
     const known = SETUP_STEPS.find((s) => s.id === id)
     if (!known) {
@@ -700,7 +813,7 @@ export async function setupStep(
         }
         console.log("setup steps (m20tool setup-step <id> [--revert] [--dry-run]):")
         for (const s of SETUP_STEPS) {
-            const revertable = s.id === "nos/chrony" || !!stepById(s.id)?.revert
+            const revertable = ["nos/chrony", "nos/dimos-host"].includes(s.id) || !!stepById(s.id)?.revert
             console.log(
                 `  ${s.id.padEnd(28)} ${s.optIn ? "(opt-in, not in setup) " : ""}${revertable ? "" : "(no revert) "}${
                     setupStepTitle(s.id)
@@ -716,7 +829,7 @@ export async function setupStep(
     }
     try {
         await prepare(dog)
-        const step = namedStep(dog, known.id)
+        const step = namedStep(dog, known.id, hostParams(options))
         const chosen = options.revert ? step.revert : step
         if (!chosen) {
             console.error(`${known.id} has no revert`)
@@ -976,6 +1089,8 @@ async function stages(options: SetupOptions, ssid: string, password: string) {
         ),
         ...(ssid ? wifiSteps(dog, ssid, password) : []),
         ...gosUplinkSteps(dog),
+        // GOS needs internet for these (git lfs, uv sync)
+        ...dimosHostSteps(dog, hostParams(options)),
     ]
     console.log(`\n== Phase 2 (over the direct cable)${dog.wired ? "" : `: you're on ${dog.how}, so checks only`}`)
     let pending = 0

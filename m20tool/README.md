@@ -98,6 +98,7 @@ every step with the commands it would run.
    - joins the Wi-Fi from step 1: saved with autoconnect off (network-safety alone decides), network-safety restarted
      into Wi-Fi mode, then it waits for wlan0 to be on it and pings over wlan0.
    - GOS's uplink through AOS's Wi-Fi (`aos-uplink`), once AOS has internet.
+   - the dimos Hosts on GOS, AOS and NOS ([below](#the-dimos-hosts)), once GOS has internet.
    - m20tool itself on GOS and AOS (`/usr/local/bin/m20tool`, `~/.local/bin/m20`).
 4. Prints the dog's addresses and logins as an `~/.ssh/config` block.
 
@@ -132,6 +133,42 @@ its next start (a reboot, `vendor_mode`), since these units feed rl_deploy and r
 | `aos/ctrlmcu-hide-tailscale`                         | ctrlmcu with `LD_PRELOAD=/opt/robot/vendor_fixes/hide_tailscale.so` (`ctrlmcu.service.d/hide-tailscale.conf`): its IP guard exits on any .104/.106 address, which tailscale0 can be. The .so is committed, built on a laptop (`board_files/aos/vendor_fixes/build_hide_tailscale.sh`, zig)                                                                                                                                                              | the drop-in and the .so removed                                                                                                                |
 | `aos/ctrlmcu-frames`                                 | **opt-in, not in setup** (a debug aid): ctrlmcu in its `open-print` mode, every MCU frame in `/var/opt/robot/data/ctrlmcu_frames/ctrlmcu.log`, logrotate (20 MB x 5) checked hourly                                                                                                                                                                                                                                                                     | the drop-in, logrotate rule and cron job removed; the log stays                                                                                |
 
+## The dimos Hosts
+
+What dimos's `onboard/install_dimos_host.sh` did (same paths, unit names and ports), as setup steps at the end of phase
+2 (GOS needs internet for `git lfs` and `uv sync`); `m20tool setup-step <id>` runs one. A step whose base isn't there
+(no dimos checkout on GOS, nothing staged yet) is skipped, not failed.
+
+| Step                               | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Revert                          |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `gos/dimos-host-stage`             | in the checkout (`--dimos-checkout`, default `/var/opt/robot/data/dimos`, the one the blueprint root runs from): `git lfs pull` of the M20 assets (the USD meshes; the boards have no git-lfs). Then the boards' copy at `/var/opt/robot/data/dimos_host`: the checkout's commit plus its uncommitted diff (a Host only takes fragments built from its own revision), its base venv (`uv sync --frozen --no-dev --no-default-groups`), the real meshes copied over the pointers and marked skip-worktree so git on the boards sees the same revision. With `--zenoh-wheel <path on GOS>`: that eclipse-zenoh wheel (`uv pip install --reinstall`) into the checkout's venv and the staged one | none                            |
+| `gos/dimos-host-sync`              | first GOS's own ssh key (made if missing) onto AOS and NOS, then the staged copy, `~/.local/bin/uv` and uv's Pythons rsynced to AOS and NOS (`--delete`, `logs/` and `.env` kept)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | none                            |
+| `gos/dimos-host`, `aos/dimos-host` | `dimos-host.service` (GOS's runs from the checkout, AOS's from the staged copy), enabled; restarted only when its unit changed, it isn't running, or it started before the staged revision                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | disabled, stopped, unit removed |
+| `nos/dimos-host`                   | NOS (plain sh, no m20tool): `dimos-host.service` on :7448 beside the drdds bridge (vendor mode) and `dimos-host-router.service`, the robot's :7447 router (rust mode); the two conflict, and the one that fits whether the bridge runs now is enabled, the other disabled                                                                                                                                                                                                                                                                                                                                                                                                                     | both disabled, stopped, removed |
+
+Every Host unit has `LimitMEMLOCK=infinity` (zenoh's shared memory mlocks its segments and silently drops samples past
+the cap, eclipse-zenoh/zenoh#2788), `CAP_NET_RAW CAP_SYS_NICE`, `LimitRTPRIO=99` and the dialout + video groups (so
+`*/dimos-host-realtime` adds nothing on boards installed this way). Where each Host runs is configuration, in one place
+(`placementLines` in `dimos_host.ts`): `HOST__CPUS` (the Host and its zenoh router), `HOST__FRAGMENT_CPUS` (its
+fragments until their modules pin themselves; empty = every core), `Nice=`, and on NOS's router
+`ZENOH_RUNTIME=(rx:(worker_threads:N))`. No `CPUAffinity=`: the Host pins itself, so this **needs a dimos with
+`HOST__CPUS` (branch `jeff/feat/host_cpus`)**; an older dimos ignores those two settings and runs unpinned.
+
+| Host         | `HOST__CPUS`                            | `HOST__FRAGMENT_CPUS` | Nice | rx threads |
+| ------------ | --------------------------------------- | --------------------- | ---- | ---------- |
+| `gos`        | 0-7 (0-3,6-7 with dimSLAM on GOS)       | (every core)          | 10   | zenoh's    |
+| `aos`        | 1-3                                     | (every core)          | 10   | zenoh's    |
+| `nos`        | 0-3                                     | (every core)          | 10   | zenoh's    |
+| `nos-router` | 6 (dimSLAM has 4-5, the Airy drivers 7) | (every core)          | 0    | 4          |
+
+`--host-cpus <host>=<cores>`, `--host-fragment-cpus <host>=<cores>`, `--host-nice <host>=<n>` (each repeatable) and
+`--router-rx-threads <n>` change them, on `setup` and `setup-step`.
+
+The patched eclipse-zenoh 1.10.2 wheel is
+[jeff-hykin/zenoh@6e66044](https://github.com/jeff-hykin/zenoh/commit/6e6604424936d4726675e32c72fe566728e70af9), built
+for aarch64; m20tool doesn't build it. A later `uv sync` in the checkout puts the locked zenoh back (and the stage step
+reinstalls the wheel on its next run).
+
 `m20tool rust_mode` / `vendor_mode` (above) switch the vendor DrDDS services themselves; its unit list is the one
 dimos's rust-mode test (`onboard/rust_mode_test/rust_mode_test.sh`) stopped, plus ctrlmcu (the test left it alone only
 because it crash-looped without `aos/ctrlmcu-hide-tailscale`).
@@ -162,8 +199,14 @@ is-active` / `restart chrony`.
 
 On GOS and AOS, inside m20tool (`board-step`): `sudo` (root steps re-run themselves under `sudo -S`), `systemctl`,
 `udevadm`, `usermod -aG video user` / `-aG dialout user`, `rmmod`, `ip`, `resolvectl`, `iptables -C` (check only),
-`nmcli`, `iw list`, `ping -I wlan0`, `ssh-keygen` (AOS's root key, once), `tailscale`, the dog's own
-`/usr/local/bin/office-nat`, and `/usr/local/bin/m20tool --version`.
+`nmcli`, `iw list`, `ping -I wlan0`, `ssh-keygen` (AOS's root key, once; GOS's user key, once), `tailscale`, the dog's
+own `/usr/local/bin/office-nat`, and `/usr/local/bin/m20tool --version`. For the dimos Hosts, on GOS as user: `git`
+(`rev-parse`, `diff`, `init`, `config`, `fetch`, `checkout`, `apply`, `ls-files`, `update-index`, `lfs pull`),
+`~/.local/bin/uv` (`sync`, `pip install`), `env`, `nice`, `sudo -n install -d` (only if it can't make the staging
+folder), `ssh` and `rsync` to AOS / NOS (`sudo -S install -d` there, the board password on stdin).
+
+On NOS, for `nos/dimos-host`: `sh` with `systemctl`, `cmp`, `cp`, `chmod`, `mktemp`, `cat`, `chown`, `rm` (as root
+through `sudo -S` for the apply / revert), and `grep` / `echo` for GOS's key in `~/.ssh/authorized_keys`.
 
 The services setup installs run their own commands (unchanged from the hand-built dog): `usb-ethernet-up` (`ip`,
 `dhclient`, `iptables`, `sysctl`, `resolvectl`), `real-time-offset` (`phc_ctl`, `curl`, `ssh`,
@@ -176,6 +219,7 @@ phc2sys`), network-safety (`nmcli`, `iw`, `tailscale`, the vendor's `ap_start.sh
   against a stand-in basic_server, no robot), `m20tool/modes_test.ts` (rust_mode / vendor_mode against three fake
   boards' systemd: order, persistence, idempotence, the robot check) and `m20tool/vendor_setup_test.ts` (the robot's own
   steps and their reverts against fake boards; chrony against the live dog's three chrony.conf files, the Deno edit and
-  NOS's sh giving the same file).
+  NOS's sh giving the same file) and `m20tool/dimos_host_test.ts` (the Host units, NOS's vendor vs rust mode unit, and
+  stage + sync + units against fake GOS / AOS / NOS: real git, fake git-lfs / uv / rsync / ssh, three runs idempotent).
 - `deno task m20tool-build` compiles all four targets into `m20tool/dist/`; `deno run -A m20tool/build.ts --release`
   also uploads them to the GitHub release `m20tool-v<VERSION>` (version: `dog.ts`, `install.sh`).

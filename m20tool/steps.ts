@@ -22,7 +22,18 @@ import {
     untgz,
 } from "./board.ts"
 import { CHRONY_CONF, CHRONY_ORIGINAL, effectiveLines, withoutDimosClock } from "./chrony.ts"
-import { BOARD_BIN, GOS_IP, OLD_CLI, VERSION } from "./dog.ts"
+import { AOS_IP, BOARD_BIN, BOARD_PASSWORD, GOS_IP, NOS_IP, OLD_CLI, VERSION } from "./dog.ts"
+import {
+    DIMOS_CHECKOUT,
+    HOST_DEST,
+    hostUnits,
+    M20_ASSETS,
+    STAGED_REVISION,
+    STARTED_REVISION,
+    UNIT_DIR,
+    UV,
+    UV_PYTHON,
+} from "./dimos_host.ts"
 import { MASK } from "./scripts.ts"
 
 export type BoardName = "GOS" | "AOS"
@@ -1361,11 +1372,14 @@ const aosRockchipMedia: BoardStep = {
 }
 
 const HOST_UNITS = ["dimos-host", "dimos-host-router"]
-/** the drop-ins for the dimos Host units install_dimos_host.sh put on this board */
+/** drop-ins for Host units from the old install_dimos_host.sh template (the dimos-host steps' units have the lines) */
 const HOST_REALTIME_FILES = () =>
-    HOST_UNITS.filter((unit) => exists(`/etc/systemd/system/${unit}.service`)).map((unit) =>
-        file(`/etc/systemd/system/${unit}.service.d/realtime.conf`, "both/dimos-host-realtime.conf", 0o644)
+    HOST_UNITS.filter((unit) =>
+        !/^LimitRTPRIO=/m.test(readText(`/etc/systemd/system/${unit}.service`) ?? "LimitRTPRIO=")
     )
+        .map((unit) =>
+            file(`/etc/systemd/system/${unit}.service.d/realtime.conf`, "both/dimos-host-realtime.conf", 0o644)
+        )
 const inDialout = () => Promise.resolve(!group("dialout")?.members.includes("user"))
 // boards installed with install_dimos_host.sh's template before dimos 950c71b8b8: the controller refuses to run unless
 // its loops are SCHED_FIFO, and the camera opens the encoder through the video group
@@ -1409,6 +1423,477 @@ function hostRealtime(board: BoardName): BoardStep {
             // user stays in dialout (the vendor's own groups are unknown here)
             actions: () => [
                 unput(...HOST_UNITS.map((unit) => `/etc/systemd/system/${unit}.service.d/realtime.conf`)),
+                daemonReload(),
+            ],
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------- dimos Hosts
+
+const checkoutOf = (p: Params) => p.dimosCheckout ?? DIMOS_CHECKOUT
+const git = (dir: string, ...args: string[]) => exec(["git", "-C", at(dir), ...args])
+/** runs a command, throwing with its output unless it exits 0 */
+async function must(argv: string[], stdin?: string) {
+    const r = await exec(argv, stdin)
+    if (r.code !== 0) {
+        throw new Error(`${argv.slice(0, 4).join(" ")}: exit ${r.code}: ${r.stderr || r.stdout}`)
+    }
+    return r.stdout
+}
+const sha256Text = async (text: string) =>
+    [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))]
+        .map((b) => b.toString(16).padStart(2, "0")).join("")
+/** a checkout's revision as dimos's code_revision() makes it: the commit, plus a digest of the uncommitted diff */
+async function revisionOf(dir: string): Promise<string> {
+    const commit = await git(dir, "rev-parse", "HEAD")
+    if (commit.code !== 0) {
+        return ""
+    }
+    const diff = (await git(dir, "diff", "HEAD", "--full-index", "--no-ext-diff", "--no-color")).stdout
+    return diff ? `${commit.stdout}+${(await sha256Text(diff)).slice(0, 8)}` : commit.stdout
+}
+const LFS_POINTER = "version https://git-lfs.github.com/spec/v1"
+/** the files under a checkout's M20 assets that are git-lfs pointers (paths relative to the checkout) */
+function lfsPointers(dir: string): string[] {
+    const found: string[] = []
+    const walk = (relative: string) => {
+        let entries: Deno.DirEntry[] = []
+        try {
+            entries = [...Deno.readDirSync(at(`${dir}/${relative}`))]
+        } catch {
+            return
+        }
+        for (const entry of entries) {
+            const path = `${relative}/${entry.name}`
+            if (entry.isDirectory) {
+                walk(path)
+            } else if (entry.isFile && (readText(`${dir}/${path}`) ?? "").startsWith(LFS_POINTER)) {
+                found.push(path)
+            }
+        }
+    }
+    walk(M20_ASSETS)
+    return found.sort()
+}
+/** where a venv's eclipse-zenoh came from (its dist-info's direct_url.json url), "" for the index or none */
+function zenohSource(venv: string): string {
+    try {
+        for (const lib of Deno.readDirSync(at(`${venv}/lib`))) {
+            const site = `${venv}/lib/${lib.name}/site-packages`
+            for (const entry of Deno.readDirSync(at(site))) {
+                if (/^eclipse_zenoh-.*\.dist-info$/.test(entry.name)) {
+                    return JSON.parse(readText(`${site}/${entry.name}/direct_url.json`) ?? "{}").url ?? ""
+                }
+            }
+        }
+    } catch {
+        // no venv
+    }
+    return ""
+}
+const hasWheel = (venv: string, wheel: string) => zenohSource(venv).endsWith(`/${wheel.split("/").pop()}`)
+const uvWheel = (venv: string, wheel: string) =>
+    must([at(UV), "pip", "install", "--reinstall", "--python", at(`${venv}/bin/python`), at(wheel)])
+
+const STAGE_LIVE = (p: Params) => ({
+    lfsPull: () => Promise.resolve(lfsPointers(checkoutOf(p)).length > 0),
+    wheelCheckout: () => Promise.resolve(!!p.zenohWheel && !hasWheel(`${checkoutOf(p)}/.venv`, p.zenohWheel)),
+    stage: async () => {
+        const staged = await revisionOf(HOST_DEST)
+        return !exists(`${HOST_DEST}/.venv/bin/dimos`) || staged !== (await revisionOf(checkoutOf(p))) ||
+            readText(STAGED_REVISION) !== staged
+    },
+    wheelStaged: () => Promise.resolve(!!p.zenohWheel && !hasWheel(`${HOST_DEST}/.venv`, p.zenohWheel)),
+    lfsCopy: () => Promise.resolve(lfsPointers(HOST_DEST).length > 0),
+})
+
+/** the boards' copy of the checkout at HOST_DEST (uncommitted changes included), its venv built once on GOS */
+async function stageHost(p: Params) {
+    const src = checkoutOf(p)
+    try {
+        Deno.mkdirSync(at(HOST_DEST), { recursive: true })
+    } catch {
+        await must(["sudo", "-n", "install", "-d", "-o", "user", "-g", "user", HOST_DEST])
+    }
+    if (!exists(`${HOST_DEST}/.git`)) {
+        await must(["git", "init", "-q", at(HOST_DEST)])
+    }
+    // revisions hashed without --full-index carry short blob ids, so short ids match the root's length
+    await must([
+        "git",
+        "-C",
+        at(HOST_DEST),
+        "config",
+        "core.abbrev",
+        String((await must(["git", "-C", at(src), "rev-parse", "--short", "HEAD"])).length),
+    ])
+    // the meshes copied in last time go back to being plain pointers for the checkout
+    const skipped = (await git(HOST_DEST, "ls-files", "-v")).stdout.split("\n").filter((l) => l.startsWith("S "))
+        .map((l) => l.slice(2))
+    if (skipped.length) {
+        await must(["git", "-C", at(HOST_DEST), "update-index", "--no-skip-worktree", ...skipped])
+    }
+    await must(["git", "-C", at(HOST_DEST), "-c", "core.hooksPath=/dev/null", "fetch", "-q", at(src), "HEAD"])
+    await must([
+        "env",
+        "GIT_LFS_SKIP_SMUDGE=1",
+        "git",
+        "-C",
+        at(HOST_DEST),
+        "-c",
+        "advice.detachedHead=false",
+        "checkout",
+        "-q",
+        "--force",
+        "--detach",
+        "FETCH_HEAD",
+    ])
+    const patch = `${HOST_DEST}/.gos_uncommitted.patch`
+    try {
+        await must(["git", "-C", at(src), "diff", "HEAD", "--binary", `--output=${at(patch)}`])
+        if (Deno.statSync(at(patch)).size > 0) {
+            await must(["git", "-C", at(HOST_DEST), "apply", at(patch)])
+        }
+    } finally {
+        if (exists(patch)) {
+            Deno.removeSync(at(patch))
+        }
+    }
+    // the base install is all `dimos host` and native-module launching need: no extras, no dev groups
+    const cache = `${HOST_DEST}/.uv-cache`
+    try {
+        await must([
+            "env",
+            `UV_CACHE_DIR=${at(cache)}`,
+            "nice",
+            "-n",
+            "15",
+            at(UV),
+            "--directory",
+            at(HOST_DEST),
+            "sync",
+            "--frozen",
+            "--no-dev",
+            "--no-default-groups",
+            "--link-mode=copy",
+        ])
+    } finally {
+        if (exists(cache)) {
+            Deno.removeSync(at(cache), { recursive: true })
+        }
+    }
+}
+
+/** real meshes over the staged pointers, skip-worktree so git-lfs-less boards still see the checkout's revision */
+async function copyMeshes(p: Params) {
+    const copied = lfsPointers(HOST_DEST).filter((path) =>
+        !lfsPointers(checkoutOf(p)).includes(path) &&
+        exists(`${checkoutOf(p)}/${path}`)
+    )
+    for (const path of copied) {
+        Deno.copyFileSync(at(`${checkoutOf(p)}/${path}`), at(`${HOST_DEST}/${path}`))
+    }
+    if (copied.length) {
+        await must(["git", "-C", at(HOST_DEST), "update-index", "--skip-worktree", ...copied])
+    }
+}
+
+const gosDimosHostStage: BoardStep = {
+    id: "gos/dimos-host-stage",
+    board: "GOS",
+    title:
+        `GOS: the dimos checkout staged for the boards at ${HOST_DEST} (uncommitted changes too, its base venv built here), the M20 meshes pulled from git-lfs, the patched zenoh wheel when given`,
+    root: false,
+    check: async (p) => {
+        const src = checkoutOf(p)
+        const missing = !exists(`${src}/.git`)
+            ? `no dimos checkout at ${src} (clone dimos there, or pass --dimos-checkout)`
+            : !exists(UV)
+            ? `no uv at ${UV} (dimos's install puts it there)`
+            : p.zenohWheel && !exists(p.zenohWheel)
+            ? `no zenoh wheel at ${p.zenohWheel} on GOS`
+            : ""
+        if (missing) {
+            return { todos: [missing], data: { missing } }
+        }
+        const live = await liveAnswers(STAGE_LIVE(p))
+        return {
+            todos: [
+                ...(live.lfsPull ? [`${lfsPointers(src).length} M20 assets in ${src} are git-lfs pointers`] : []),
+                ...(live.wheelCheckout ? [`eclipse-zenoh in ${src}/.venv isn't ${p.zenohWheel}`] : []),
+                ...(live.stage ? [`${HOST_DEST} isn't staged at ${src}'s revision`] : []),
+                ...(live.wheelStaged && !live.stage
+                    ? [`eclipse-zenoh in ${HOST_DEST}/.venv isn't ${p.zenohWheel}`]
+                    : []),
+                ...(live.lfsCopy && !live.stage
+                    ? [`${lfsPointers(HOST_DEST).length} M20 assets in ${HOST_DEST} are git-lfs pointers`]
+                    : []),
+            ],
+            data: { live },
+        }
+    },
+    actions: (p) => {
+        const src = checkoutOf(p)
+        const live = STAGE_LIVE(p)
+        return [
+            onlyIf(p, "lfsPull", live.lfsPull, "the M20 assets are real files", [{
+                kind: "do",
+                text: `git -C ${src} lfs pull --include=${M20_ASSETS}/**`,
+                run: async () => {
+                    await must(["git", "-C", at(src), "lfs", "pull", `--include=${M20_ASSETS}/**`])
+                },
+            }]),
+            // the patched eclipse-zenoh 1.10.2 (github.com/jeff-hykin/zenoh 6e66044), which the boards then get too
+            ...(p.zenohWheel
+                ? [onlyIf(p, "wheelCheckout", live.wheelCheckout, `${src}/.venv already has it`, [{
+                    kind: "do",
+                    text: `${UV} pip install --reinstall --python ${src}/.venv/bin/python ${p.zenohWheel}`,
+                    run: async () => {
+                        await uvWheel(`${src}/.venv`, p.zenohWheel!)
+                    },
+                }])]
+                : []),
+            {
+                kind: "do",
+                text:
+                    `(only if not staged at the checkout's revision) ${HOST_DEST} owned by user (sudo -n install -d if need be); git init there; git fetch ${src} HEAD; GIT_LFS_SKIP_SMUDGE=1 git checkout --force --detach FETCH_HEAD; git apply ${src}'s uncommitted diff; UV_CACHE_DIR=${HOST_DEST}/.uv-cache nice -n 15 ${UV} sync --frozen --no-dev --no-default-groups --link-mode=copy; the cache removed`,
+                run: async () => {
+                    if (await live.stage()) {
+                        await stageHost(p)
+                    }
+                },
+            },
+            ...(p.zenohWheel
+                ? [{
+                    kind: "do" as const,
+                    text:
+                        `(only if it isn't there) ${UV} pip install --reinstall --python ${HOST_DEST}/.venv/bin/python ${p.zenohWheel}`,
+                    run: async () => {
+                        if (await live.wheelStaged()) {
+                            await uvWheel(`${HOST_DEST}/.venv`, p.zenohWheel!)
+                        }
+                    },
+                }]
+                : []),
+            {
+                kind: "do",
+                text:
+                    `copy ${src}'s real M20 assets over ${HOST_DEST}'s git-lfs pointers (the boards have no git-lfs), then git update-index --skip-worktree on them so the boards' revision stays the checkout's`,
+                run: () => copyMeshes(p),
+            },
+            {
+                kind: "do",
+                text:
+                    `write ${HOST_DEST}'s revision to ${STAGED_REVISION} (if it changed): the boards restart their Host when it does`,
+                run: async () => {
+                    const revision = await revisionOf(HOST_DEST)
+                    if (readText(STAGED_REVISION) !== revision) {
+                        Deno.writeTextFileSync(at(STAGED_REVISION), revision)
+                    }
+                },
+            },
+        ]
+    },
+}
+
+// GOS rsyncs to the boards as user, with its own key (setup puts it on AOS and NOS first: gos/user-key, aos/trust-gos)
+const SYNC_BOARDS: [string, string][] = [["AOS", AOS_IP], ["NOS", NOS_IP]]
+const SSH_OPTIONS = [
+    "-o",
+    "BatchMode=yes",
+    // every M20 has these addresses, so their host keys aren't pinned
+    "-o",
+    "StrictHostKeyChecking=no",
+    "-o",
+    "UserKnownHostsFile=/dev/null",
+    "-o",
+    "LogLevel=ERROR",
+]
+/** the three copies to a board: uv, uv's Pythons (the venv's interpreter), the staged checkout + venv */
+const syncs = (ip: string): string[][] => [
+    [at(UV), `user@${ip}:.local/bin/uv`],
+    [`${at(UV_PYTHON)}/`, `user@${ip}:.local/share/uv/python/`],
+    ["--delete", "--exclude", "/logs", "--exclude", "/.env", `${at(HOST_DEST)}/`, `user@${ip}:${HOST_DEST}/`],
+]
+/** those whose source is on GOS (uv may use a system Python: no uv Pythons) */
+const presentSyncs = (ip: string) => syncs(ip).filter((args) => exists(args.at(-2)!))
+const rsync = (args: string[], dryRun = false) =>
+    exec([
+        "nice",
+        "rsync",
+        "-a",
+        ...(dryRun ? ["--dry-run", "--itemize-changes"] : []),
+        "-e",
+        `ssh ${SSH_OPTIONS.join(" ")}`,
+        ...args,
+    ])
+const sshTo = (ip: string, command: string, stdin?: string) =>
+    exec(["ssh", ...SSH_OPTIONS, `user@${ip}`, command], stdin)
+
+const gosUserKey: BoardStep = {
+    id: "gos/user-key",
+    board: "GOS",
+    title:
+        "GOS: its own ssh key (~/.ssh/id_ed25519), which AOS and NOS trust so GOS can copy the dimos Hosts' files there",
+    root: false,
+    check: () => {
+        const key = readText("/home/user/.ssh/id_ed25519.pub")?.trim()
+        return Promise.resolve({ todos: key ? [] : ["GOS's user has no ssh key"], data: { gosKey: key } })
+    },
+    actions: () => [{
+        kind: "do",
+        text: "ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 (only if there's no key)",
+        run: async () => {
+            if (!exists("/home/user/.ssh/id_ed25519")) {
+                Deno.mkdirSync(at("/home/user/.ssh"), { recursive: true, mode: 0o700 })
+                await must(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", at("/home/user/.ssh/id_ed25519")])
+            }
+        },
+    }],
+}
+
+const gosDimosHostSync: BoardStep = {
+    id: "gos/dimos-host-sync",
+    board: "GOS",
+    title: `GOS: its staged ${HOST_DEST}, uv and uv's Pythons rsynced to AOS and NOS (the same paths there)`,
+    root: false,
+    check: async () => {
+        if (!exists(STAGED_REVISION)) {
+            const missing = `nothing staged at ${HOST_DEST} yet (gos/dimos-host-stage)`
+            return { todos: [missing], data: { missing } }
+        }
+        const todos: string[] = []
+        for (const [name, ip] of SYNC_BOARDS) {
+            if ((await sshTo(ip, "true")).code !== 0) {
+                todos.push(`GOS can't ssh to ${name} (${ip}) with its own key`)
+                continue
+            }
+            for (const args of presentSyncs(ip)) {
+                const r = await rsync(args, true)
+                const changes = r.stdout.split("\n").filter(Boolean).length
+                if (r.code !== 0 || changes) {
+                    todos.push(
+                        `${name}: ${args.at(-1)} ${
+                            r.code ? `can't be compared (rsync exit ${r.code})` : `differs (${changes} changes)`
+                        }`,
+                    )
+                }
+            }
+        }
+        return { todos }
+    },
+    actions: () =>
+        SYNC_BOARDS.flatMap(([name, ip]) => [
+            {
+                kind: "do" as const,
+                text:
+                    `ssh ${name} (${ip}): sudo -S install -d -o user -g user ${HOST_DEST} (the board password on stdin), mkdir -p ~/.local/bin ~/.local/share/uv/python`,
+                run: async () => {
+                    const r = await sshTo(
+                        ip,
+                        `sudo -S -p '' install -d -o user -g user ${HOST_DEST} && mkdir -p .local/bin .local/share/uv/python`,
+                        `${BOARD_PASSWORD}\n`,
+                    )
+                    if (r.code !== 0) {
+                        throw new Error(`${name}: ${r.stderr || r.stdout || `ssh exit ${r.code}`}`)
+                    }
+                },
+            },
+            ...syncs(ip).map((args) => ({
+                kind: "do" as const,
+                text: `nice rsync -a ${args.join(" ")}${args.length === 2 ? " (if it's on GOS)" : ""}`,
+                run: async () => {
+                    if (!exists(args.at(-2)!)) {
+                        return
+                    }
+                    const r = await rsync(args)
+                    if (r.code !== 0) {
+                        throw new Error(`rsync to ${name}: exit ${r.code}: ${r.stderr}`)
+                    }
+                },
+            })),
+        ]),
+}
+
+/** the board's dimos Host units (dimos_host.ts) installed and the Host running the staged revision */
+function dimosHost(board: BoardName): BoardStep {
+    const name = board === "GOS" ? "gos" : "aos"
+    const unit = "dimos-host.service"
+    const files = (p: Params) =>
+        Object.entries(hostUnits(name, p)).map(([unitName, text]) => ({
+            path: `${UNIT_DIR}/${unitName}`,
+            content: text,
+            mode: 0o644,
+        }))
+    const home = (p: Params) => board === "GOS" ? checkoutOf(p) : HOST_DEST
+    const staleRevision = () => Promise.resolve(readText(STARTED_REVISION) !== readText(STAGED_REVISION))
+    const live = { enable: () => notEnabledNow(unit), stale: staleRevision }
+    return {
+        id: `${name}/dimos-host`,
+        board,
+        title: `${board}: its dimos Host (${unit}: zenoh router + fragment supervisor, run from ${
+            board === "GOS" ? "the checkout" : HOST_DEST
+        }), restarted when its unit or the staged revision changed`,
+        root: true,
+        check: async (p) => {
+            if (!exists(`${home(p)}/.venv/bin/dimos`) || !exists(STAGED_REVISION)) {
+                const missing = `no staged dimos at ${home(p)} yet (gos/dimos-host-stage${
+                    board === "AOS" ? ", gos/dimos-host-sync" : ""
+                })`
+                return { todos: [missing], data: { missing } }
+            }
+            return {
+                todos: [
+                    ...filesDiffer(files(p)),
+                    ...(await notEnabled(unit)),
+                    ...((await active(unit)) ? [] : [`${unit} not running`]),
+                    ...((await staleRevision()) ? [`${unit} started before the staged revision`] : []),
+                ],
+                data: { live: await liveAnswers(live) },
+            }
+        },
+        actions: (p) => [
+            ...putAll(files(p)),
+            daemonReload(),
+            onlyIf(p, "enable", live.enable, "it's already enabled", [sys("systemctl", "enable", unit)]),
+            {
+                kind: "do",
+                text:
+                    `systemctl restart ${unit} only if its unit changed above, it isn't running, or it started before the staged revision (a Host reads its revision once, at start); then note that revision in ${STARTED_REVISION}`,
+                run: async () => {
+                    if (
+                        changedPaths.some((path) => path.startsWith(`${UNIT_DIR}/dimos-host`)) ||
+                        !(await active(unit)) ||
+                        (await staleRevision())
+                    ) {
+                        await must(["systemctl", "restart", unit])
+                    }
+                    if (await staleRevision()) {
+                        // no backup: it changes with every new revision
+                        const dir = STARTED_REVISION.replace(/\/[^/]*$/, "")
+                        Deno.mkdirSync(at(dir), { recursive: true })
+                        Deno.writeTextFileSync(at(STARTED_REVISION), readText(STAGED_REVISION) ?? "")
+                        const owner = Deno.statSync(at("/home/user"))
+                        Deno.chownSync(at(STARTED_REVISION), owner.uid!, owner.gid!)
+                    }
+                },
+            },
+        ],
+        revert: {
+            check: (p) => Promise.resolve(files(p).filter((f) => exists(f.path)).map((f) => `${f.path} is there`)),
+            // the staged files stay
+            actions: (p) => [
+                {
+                    kind: "do",
+                    text: `systemctl disable --now ${unit} (if installed)`,
+                    run: async () => {
+                        if (exists(`${UNIT_DIR}/${unit}`)) {
+                            await must(["systemctl", "disable", "--now", unit])
+                        }
+                    },
+                },
+                unput(...files(p).map((f) => f.path), STARTED_REVISION),
                 daemonReload(),
             ],
         },
@@ -1508,6 +1993,12 @@ export const STEPS: BoardStep[] = [
     authorizedKey("gos/ssh-key", "GOS", "this computer's key on GOS", (p) => p.pubkey),
     authorizedKey("aos/ssh-key", "AOS", "this computer's key on AOS", (p) => p.pubkey),
     authorizedKey("gos/trust-aos", "GOS", "GOS trusts AOS's root key (AOS's clock asks GOS)", (p) => p.aosRootKey),
+    authorizedKey(
+        "aos/trust-gos",
+        "AOS",
+        "AOS trusts GOS's user key (GOS copies the dimos Hosts' files)",
+        (p) => p.gosKey,
+    ),
     docs("GOS"),
     docs("AOS"),
     usbEthernet,
@@ -1533,6 +2024,11 @@ export const STEPS: BoardStep[] = [
     aosVendorCpuset,
     aosCtrlmcuHideTailscale,
     aosCtrlmcuFrames,
+    gosDimosHostStage,
+    gosUserKey,
+    gosDimosHostSync,
+    dimosHost("GOS"),
+    dimosHost("AOS"),
     wifi,
     aosUplink,
     dropRoute,

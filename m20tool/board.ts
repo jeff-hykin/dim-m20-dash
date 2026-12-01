@@ -23,6 +23,24 @@ export type Params = {
     live?: Record<string, boolean>
     /** AOS has internet over wlan0 (GOS's uplink through it is safe) */
     aosWlanOnline?: boolean
+    /** the dimos checkout on GOS the blueprint root runs from (dimos_host.ts DIMOS_CHECKOUT by default) */
+    dimosCheckout?: string
+    /** a patched eclipse-zenoh wheel on GOS, installed into the Hosts' venvs (optional) */
+    zenohWheel?: string
+    /** each dimos Host's placement, over dimos_host.ts DEFAULT_PLACEMENT */
+    hostPlacement?: Partial<
+        Record<
+            "gos" | "aos" | "nos" | "nos-router",
+            Partial<{
+                cpus: string
+                fragmentCpus: string
+                nice: number
+                rxThreads: number
+            }>
+        >
+    >
+    /** GOS's own (user) ssh key, for AOS to trust (GOS rsyncs the dimos Hosts' files there) */
+    gosKey?: string
 }
 
 export type Action =
@@ -39,6 +57,7 @@ const testRoot = Deno.env.get("M20_TEST_ROOT") ?? ""
 const BOARD_PREFIXES = [
     "/boot/",
     "/etc/",
+    "/var/opt/",
     "/usr/",
     "/home/",
     "/root/",

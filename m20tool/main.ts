@@ -15,6 +15,7 @@ import {
 } from "./robot.ts"
 import { cleanupRunners, findDog, installSteps, prepare, runStep, setup, setupStep } from "./setup.ts"
 import { boardStep } from "./board_step.ts"
+import { DIMOS_CHECKOUT, hostParamsFrom } from "./dimos_host.ts"
 import { type Board, run, sshArgs, sshPortOpen } from "./remote.ts"
 import { compiled } from "./install.ts"
 import { exec as localExec } from "./board.ts"
@@ -152,8 +153,22 @@ const cli = new Command()
     .option("--gos <target:string>", "ssh target for GOS (default: the cable, the internal address, then Tailscale)")
     .option("--aos <target:string>", "ssh target for AOS (default: 10.21.31.103, through GOS)")
     .option("--laptop-iface <iface:string>", "This computer's interface with the direct cable (default: found)")
+    .option("--dimos-checkout <path:string>", "dimos Hosts: the dimos checkout on GOS the blueprint root runs from", {
+        default: DIMOS_CHECKOUT,
+    })
+    .option("--zenoh-wheel <path:string>", "dimos Hosts: a patched eclipse-zenoh wheel on GOS for every Host's venv")
+    .option("--host-cpus <spec:string>", "dimos Hosts: a Host's cores (gos|aos|nos|nos-router=<list>)", {
+        collect: true,
+    })
+    .option("--host-fragment-cpus <spec:string>", "dimos Hosts: its fragments' cores (empty = every core)", {
+        collect: true,
+    })
+    .option("--host-nice <spec:string>", "dimos Hosts: a Host's nice level (gos|aos|nos|nos-router=<n>)", {
+        collect: true,
+    })
+    .option("--router-rx-threads <n:integer>", "dimos Hosts: NOS's router's zenoh rx worker threads (default 4)")
     .action(async (options) => {
-        exitCode = await setup({ ...options, dryRun: !!options.dryRun })
+        exitCode = await setup({ ...options, ...hostParamsFrom(options), dryRun: !!options.dryRun })
     })
     .command(
         "setup-step",
@@ -164,8 +179,27 @@ const cli = new Command()
     .option("--dry-run", "Run only the read-only check; print the commands it would run, change nothing")
     .option("--gos <target:string>", "ssh target for GOS")
     .option("--aos <target:string>", "ssh target for AOS")
+    .option("--dimos-checkout <path:string>", "dimos Hosts: the dimos checkout on GOS the blueprint root runs from", {
+        default: DIMOS_CHECKOUT,
+    })
+    .option("--zenoh-wheel <path:string>", "dimos Hosts: a patched eclipse-zenoh wheel on GOS for every Host's venv")
+    .option("--host-cpus <spec:string>", "dimos Hosts: a Host's cores (gos|aos|nos|nos-router=<list>)", {
+        collect: true,
+    })
+    .option("--host-fragment-cpus <spec:string>", "dimos Hosts: its fragments' cores (empty = every core)", {
+        collect: true,
+    })
+    .option("--host-nice <spec:string>", "dimos Hosts: a Host's nice level (gos|aos|nos|nos-router=<n>)", {
+        collect: true,
+    })
+    .option("--router-rx-threads <n:integer>", "dimos Hosts: NOS's router's zenoh rx worker threads (default 4)")
     .action(async (options, id?: string) => {
-        exitCode = await setupStep(id, { ...options, revert: !!options.revert, dryRun: !!options.dryRun })
+        exitCode = await setupStep(id, {
+            ...options,
+            ...hostParamsFrom(options),
+            revert: !!options.revert,
+            dryRun: !!options.dryRun,
+        })
     })
     .command(
         "install-on-dog",
