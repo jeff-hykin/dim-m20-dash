@@ -35,6 +35,8 @@ import {
     UV_PYTHON,
 } from "./dimos_host.ts"
 import { MASK } from "./scripts.ts"
+import { extractPolicies, POLICY_DIR, RL_DEPLOY } from "./policies.ts"
+import { SWITCH_CONF, SWITCH_DIR, SWITCH_SCRIPTS, switchConfig } from "./switch.ts"
 
 export type BoardName = "GOS" | "AOS"
 
@@ -1381,8 +1383,7 @@ const HOST_REALTIME_FILES = () =>
             file(`/etc/systemd/system/${unit}.service.d/realtime.conf`, "both/dimos-host-realtime.conf", 0o644)
         )
 const inDialout = () => Promise.resolve(!group("dialout")?.members.includes("user"))
-// boards installed with install_dimos_host.sh's template before dimos 950c71b8b8: the controller refuses to run unless
-// its loops are SCHED_FIFO, and the camera opens the encoder through the video group
+// for boards installed with the pre-950c71b8b8 template: the controller needs SCHED_FIFO, the camera the video group
 function hostRealtime(board: BoardName): BoardStep {
     const aos = board === "AOS"
     return {
@@ -1477,34 +1478,55 @@ function lfsPointers(dir: string): string[] {
     return found.sort()
 }
 /** where a venv's eclipse-zenoh came from (its dist-info's direct_url.json url), "" for the index or none */
-function zenohSource(venv: string): string {
+/** eclipse-zenoh in a venv: its version, and its source when it didn't come from the package index (a local wheel) */
+function zenohInstalled(venv: string): { version: string; url: string } | null {
     try {
         for (const lib of Deno.readDirSync(at(`${venv}/lib`))) {
             const site = `${venv}/lib/${lib.name}/site-packages`
             for (const entry of Deno.readDirSync(at(site))) {
-                if (/^eclipse_zenoh-.*\.dist-info$/.test(entry.name)) {
-                    return JSON.parse(readText(`${site}/${entry.name}/direct_url.json`) ?? "{}").url ?? ""
+                const match = entry.name.match(/^eclipse_zenoh-(.*)\.dist-info$/)
+                if (match) {
+                    const url = JSON.parse(readText(`${site}/${entry.name}/direct_url.json`) ?? "{}").url ?? ""
+                    return { version: match[1], url }
                 }
             }
         }
     } catch {
         // no venv
     }
-    return ""
+    return null
 }
-const hasWheel = (venv: string, wheel: string) => zenohSource(venv).endsWith(`/${wheel.split("/").pop()}`)
-const uvWheel = (venv: string, wheel: string) =>
-    must([at(UV), "pip", "install", "--reinstall", "--python", at(`${venv}/bin/python`), at(wheel)])
+/** the eclipse-zenoh version the checkout's uv.lock pins */
+const lockedZenoh = (checkout: string) =>
+    (readText(`${checkout}/uv.lock`) ?? "").match(/\[\[package\]\]\nname = "eclipse-zenoh"\nversion = "([^"]+)"/)
+        ?.[1] ?? ""
+/** a venv whose eclipse-zenoh isn't the locked one from the package index (an older setup's patched wheel) */
+function offLockZenoh(venv: string, checkout: string): boolean {
+    const installed = zenohInstalled(venv)
+    const locked = lockedZenoh(checkout)
+    return !!installed && !!locked && (installed.url !== "" || installed.version !== locked)
+}
+const stockZenoh = (venv: string, checkout: string) =>
+    must([
+        at(UV),
+        "pip",
+        "install",
+        "--reinstall",
+        "--no-deps",
+        "--python",
+        at(`${venv}/bin/python`),
+        `eclipse-zenoh==${lockedZenoh(checkout)}`,
+    ])
 
 const STAGE_LIVE = (p: Params) => ({
     lfsPull: () => Promise.resolve(lfsPointers(checkoutOf(p)).length > 0),
-    wheelCheckout: () => Promise.resolve(!!p.zenohWheel && !hasWheel(`${checkoutOf(p)}/.venv`, p.zenohWheel)),
+    zenohCheckout: () => Promise.resolve(offLockZenoh(`${checkoutOf(p)}/.venv`, checkoutOf(p))),
     stage: async () => {
         const staged = await revisionOf(HOST_DEST)
         return !exists(`${HOST_DEST}/.venv/bin/dimos`) || staged !== (await revisionOf(checkoutOf(p))) ||
             readText(STAGED_REVISION) !== staged
     },
-    wheelStaged: () => Promise.resolve(!!p.zenohWheel && !hasWheel(`${HOST_DEST}/.venv`, p.zenohWheel)),
+    zenohStaged: () => Promise.resolve(offLockZenoh(`${HOST_DEST}/.venv`, HOST_DEST)),
     lfsCopy: () => Promise.resolve(lfsPointers(HOST_DEST).length > 0),
 })
 
@@ -1603,7 +1625,7 @@ const gosDimosHostStage: BoardStep = {
     id: "gos/dimos-host-stage",
     board: "GOS",
     title:
-        `GOS: the dimos checkout staged for the boards at ${HOST_DEST} (uncommitted changes too, its base venv built here), the M20 meshes pulled from git-lfs, the patched zenoh wheel when given`,
+        `GOS: the dimos checkout staged for the boards at ${HOST_DEST} (uncommitted changes too, its base venv built here), the M20 meshes pulled from git-lfs, the locked eclipse-zenoh in both venvs (no patched wheel)`,
     root: false,
     check: async (p) => {
         const src = checkoutOf(p)
@@ -1611,8 +1633,6 @@ const gosDimosHostStage: BoardStep = {
             ? `no dimos checkout at ${src} (clone dimos there, or pass --dimos-checkout)`
             : !exists(UV)
             ? `no uv at ${UV} (dimos's install puts it there)`
-            : p.zenohWheel && !exists(p.zenohWheel)
-            ? `no zenoh wheel at ${p.zenohWheel} on GOS`
             : ""
         if (missing) {
             return { todos: [missing], data: { missing } }
@@ -1621,10 +1641,10 @@ const gosDimosHostStage: BoardStep = {
         return {
             todos: [
                 ...(live.lfsPull ? [`${lfsPointers(src).length} M20 assets in ${src} are git-lfs pointers`] : []),
-                ...(live.wheelCheckout ? [`eclipse-zenoh in ${src}/.venv isn't ${p.zenohWheel}`] : []),
+                ...(live.zenohCheckout ? [`eclipse-zenoh in ${src}/.venv isn't uv.lock's from the package index`] : []),
                 ...(live.stage ? [`${HOST_DEST} isn't staged at ${src}'s revision`] : []),
-                ...(live.wheelStaged && !live.stage
-                    ? [`eclipse-zenoh in ${HOST_DEST}/.venv isn't ${p.zenohWheel}`]
+                ...(live.zenohStaged && !live.stage
+                    ? [`eclipse-zenoh in ${HOST_DEST}/.venv isn't uv.lock's from the package index`]
                     : []),
                 ...(live.lfsCopy && !live.stage
                     ? [`${lfsPointers(HOST_DEST).length} M20 assets in ${HOST_DEST} are git-lfs pointers`]
@@ -1644,16 +1664,15 @@ const gosDimosHostStage: BoardStep = {
                     await must(["git", "-C", at(src), "lfs", "pull", `--include=${M20_ASSETS}/**`])
                 },
             }]),
-            // the patched eclipse-zenoh 1.10.2 (github.com/jeff-hykin/zenoh 6e66044), which the boards then get too
-            ...(p.zenohWheel
-                ? [onlyIf(p, "wheelCheckout", live.wheelCheckout, `${src}/.venv already has it`, [{
-                    kind: "do",
-                    text: `${UV} pip install --reinstall --python ${src}/.venv/bin/python ${p.zenohWheel}`,
-                    run: async () => {
-                        await uvWheel(`${src}/.venv`, p.zenohWheel!)
-                    },
-                }])]
-                : []),
+            // dimos turns zenoh's shared memory off (zenoh_shm=False), so an older setup's patched wheel goes back to the lock's
+            onlyIf(p, "zenohCheckout", live.zenohCheckout, `${src}/.venv has uv.lock's`, [{
+                kind: "do",
+                text:
+                    `${UV} pip install --reinstall --no-deps --python ${src}/.venv/bin/python eclipse-zenoh==<uv.lock's>`,
+                run: async () => {
+                    await stockZenoh(`${src}/.venv`, src)
+                },
+            }]),
             {
                 kind: "do",
                 text:
@@ -1664,18 +1683,16 @@ const gosDimosHostStage: BoardStep = {
                     }
                 },
             },
-            ...(p.zenohWheel
-                ? [{
-                    kind: "do" as const,
-                    text:
-                        `(only if it isn't there) ${UV} pip install --reinstall --python ${HOST_DEST}/.venv/bin/python ${p.zenohWheel}`,
-                    run: async () => {
-                        if (await live.wheelStaged()) {
-                            await uvWheel(`${HOST_DEST}/.venv`, p.zenohWheel!)
-                        }
-                    },
-                }]
-                : []),
+            {
+                kind: "do",
+                text:
+                    `(only if it isn't uv.lock's) ${UV} pip install --reinstall --no-deps --python ${HOST_DEST}/.venv/bin/python eclipse-zenoh==<uv.lock's>`,
+                run: async () => {
+                    if (await live.zenohStaged()) {
+                        await stockZenoh(`${HOST_DEST}/.venv`, HOST_DEST)
+                    }
+                },
+            },
             {
                 kind: "do",
                 text:
@@ -1900,6 +1917,94 @@ function dimosHost(board: BoardName): BoardStep {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------- walking policies
+
+/** the policies rl_deploy carries, as the files they go to (read at check / apply time, on AOS) */
+const policyFiles = (): FileSpec[] =>
+    extractPolicies(Deno.readFileSync(at(RL_DEPLOY))).map((policy) => ({
+        path: `${POLICY_DIR}/${policy.file}`,
+        content: policy.bytes,
+        mode: 0o644,
+    }))
+
+const aosWalkingPolicies: BoardStep = {
+    id: "aos/walking-policies",
+    board: "AOS",
+    title:
+        `AOS: the vendor walking policies (the ONNX models inside ${RL_DEPLOY}) read out into ${POLICY_DIR}, where dimos's M20 controller (--m20controller.policy-dir) loads them`,
+    root: true,
+    check: () => {
+        if (!exists(RL_DEPLOY)) {
+            const missing = `no rl_deploy at ${RL_DEPLOY} on AOS`
+            return Promise.resolve({ todos: [missing], data: { missing } })
+        }
+        const files = policyFiles()
+        return Promise.resolve({
+            todos: files.length ? filesDiffer(files) : [`no __policy_* models found in ${RL_DEPLOY}`],
+        })
+    },
+    actions: () => [{
+        kind: "do",
+        text:
+            `read each __policy_<name>_ ONNX model out of ${RL_DEPLOY} (its ELF symbol table) and write it as ${POLICY_DIR}/<name>.onnx (0644; only those missing or different)`,
+        run: () => {
+            const files = policyFiles()
+            if (!files.length) {
+                throw new Error(`no __policy_* models found in ${RL_DEPLOY}`)
+            }
+            files.forEach((f) => put(f.path, f.content, f.mode))
+        },
+    }],
+    revert: {
+        check: () =>
+            Promise.resolve(
+                exists(RL_DEPLOY) ? policyFiles().filter((f) => exists(f.path)).map((f) => `${f.path} is there`) : [],
+            ),
+        actions: () => [{
+            kind: "do",
+            text: `remove the ${POLICY_DIR}/<name>.onnx files rl_deploy's models went to (those that are there)`,
+            run: () => removeFiles(policyFiles().map((f) => f.path)),
+        }],
+    },
+}
+
+// ---------------------------------------------------------------------------------------------------- rust_on / vendor_on
+
+const switchFiles = (p: Params): FileSpec[] => [
+    ...SWITCH_SCRIPTS.map((name) => file(`${SWITCH_DIR}/${name}`, `gos/switch/${name}`, 0o755)),
+    { path: `${SWITCH_DIR}/config.sh`, content: switchConfig(checkoutOf(p)), mode: 0o644 },
+]
+
+const gosRustSwitch: BoardStep = {
+    id: "gos/rust-switch",
+    board: "GOS",
+    title:
+        `GOS: m20tool rust_on / vendor_on's scripts in ${SWITCH_DIR} (stop the vendor units, NOS's Host as the router, restart the Hosts, \`dimos run m20\` with the controller walking; and back), and ${SWITCH_CONF} for your premap (only if missing)`,
+    root: false,
+    check: (p) =>
+        Promise.resolve({
+            todos: [...filesDiffer(switchFiles(p)), ...(exists(SWITCH_CONF) ? [] : [`${SWITCH_CONF} missing`])],
+        }),
+    actions: (p) => [
+        ...putAll(switchFiles(p)),
+        {
+            kind: "do",
+            text:
+                `write ${SWITCH_CONF} from board_files/gos/switch/switch.conf (only if it's missing: it's yours to edit)`,
+            run: () => {
+                if (!exists(SWITCH_CONF)) {
+                    put(SWITCH_CONF, fileText("gos/switch/switch.conf"), 0o644)
+                }
+            },
+        },
+    ],
+    revert: {
+        // your switch.conf stays
+        check: (p) => Promise.resolve(switchFiles(p).filter((f) => exists(f.path)).map((f) => `${f.path} is there`)),
+        actions: (p) => [unput(...switchFiles(p).map((f) => f.path))],
+    },
+}
+
 /** dimos's old chrony clock sync out of chrony.conf (chrony.ts); chrony restarted only if it runs and that changed */
 function chrony(board: BoardName): BoardStep {
     const text = () => readText(CHRONY_CONF) ?? ""
@@ -2029,6 +2134,8 @@ export const STEPS: BoardStep[] = [
     gosDimosHostSync,
     dimosHost("GOS"),
     dimosHost("AOS"),
+    aosWalkingPolicies,
+    gosRustSwitch,
     wifi,
     aosUplink,
     dropRoute,

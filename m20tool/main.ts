@@ -18,6 +18,7 @@ import { boardStep } from "./board_step.ts"
 import { DIMOS_CHECKOUT, hostParamsFrom } from "./dimos_host.ts"
 import { type Board, run, sshArgs, sshPortOpen } from "./remote.ts"
 import { compiled } from "./install.ts"
+import { SWITCH_DIR } from "./switch.ts"
 import { exec as localExec } from "./board.ts"
 import { boardExec, describeStates, type Mode, query, type RobotState, switchMode, thisBoard } from "./modes.ts"
 
@@ -73,7 +74,7 @@ async function overSsh(name: string, options: RobotOptions, extra: string[] = []
     const remote = ["m20tool", name, ...(options.foreground ? ["--foreground"] : []), ...extra].join(" ")
     console.error(
         `(${
-            extra.length || name === "mode"
+            extra.length || ["mode", "rust_on", "vendor_on"].includes(name)
                 ? "not on the dog"
                 : "basic_server doesn't answer from here"
         }: running \`${remote}\` on GOS, ${gos.target})`,
@@ -156,7 +157,6 @@ const cli = new Command()
     .option("--dimos-checkout <path:string>", "dimos Hosts: the dimos checkout on GOS the blueprint root runs from", {
         default: DIMOS_CHECKOUT,
     })
-    .option("--zenoh-wheel <path:string>", "dimos Hosts: a patched eclipse-zenoh wheel on GOS for every Host's venv")
     .option("--host-cpus <spec:string>", "dimos Hosts: a Host's cores (gos|aos|nos|nos-router=<list>)", {
         collect: true,
     })
@@ -182,7 +182,6 @@ const cli = new Command()
     .option("--dimos-checkout <path:string>", "dimos Hosts: the dimos checkout on GOS the blueprint root runs from", {
         default: DIMOS_CHECKOUT,
     })
-    .option("--zenoh-wheel <path:string>", "dimos Hosts: a patched eclipse-zenoh wheel on GOS for every Host's venv")
     .option("--host-cpus <spec:string>", "dimos Hosts: a Host's cores (gos|aos|nos|nos-router=<list>)", {
         collect: true,
     })
@@ -311,6 +310,55 @@ for (const mode of ["rust", "vendor"] as const) {
             }),
     )
 }
+
+const SWITCH_HELP = {
+    rust_on:
+        "Vendor stack off, rust m20 on (not across reboots): stop the vendor units, NOS's Host as the router, restart the Hosts, `dimos run m20` with dimos's controller walking. The dog must be down. Extra args go to `dimos run m20`; a premap: MAP_FILE in ~/.config/m20tool/switch.conf",
+    vendor_on: "Back from rust_on: stop the dimos run, start the vendor units (rl_deploy walks). The dog must be down",
+}
+
+/** GOS's rust_on.sh / vendor_on.sh (setup's gos/rust-switch): run there, a laptop runs them on GOS over ssh */
+async function switchCommand(name: "rust_on" | "vendor_on", args: string[]): Promise<number> {
+    if (args.some((arg) => arg === "--help" || arg === "-h")) {
+        console.log(`m20tool ${name}${name === "rust_on" ? " [dimos run m20 args...]" : ""}: ${SWITCH_HELP[name]}`)
+        return 0
+    }
+    const here = thisBoard(Deno.networkInterfaces().map((i) => i.address))
+    if (!here) {
+        return await overSsh(name, {}, args.map((arg) => `'${arg.replaceAll("'", `'\\''`)}'`))
+    }
+    if (here !== "GOS") {
+        console.error(`${name} runs on GOS (this is ${here})`)
+        return 1
+    }
+    const script = `${SWITCH_DIR}/${name}.sh`
+    try {
+        Deno.statSync(script)
+    } catch {
+        console.error(`no ${script}: m20tool setup-step gos/rust-switch`)
+        return 1
+    }
+    return (await new Deno.Command("bash", { args: [script, ...args] }).spawn().status).code
+}
+
+cli.command(
+    "rust_on",
+    new Command()
+        .description(SWITCH_HELP.rust_on)
+        .arguments("[args...:string]")
+        .useRawArgs()
+        .action(async (_options: unknown, ...args: string[]) => {
+            exitCode = await switchCommand("rust_on", args)
+        }),
+)
+cli.command(
+    "vendor_on",
+    new Command()
+        .description(SWITCH_HELP.vendor_on)
+        .action(async () => {
+            exitCode = await switchCommand("vendor_on", [])
+        }),
+)
 
 for (const [name, info] of Object.entries(COMMANDS)) {
     let command = new Command()

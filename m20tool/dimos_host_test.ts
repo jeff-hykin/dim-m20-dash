@@ -118,16 +118,18 @@ case "$1" in
     for f in $(grep -rl '^version https://git-lfs' dimos/robot/deeprobotics/m20/assets); do cp "$FAKE_LFS/$(sed -n 's/^oid sha256://p' "$f")" "$f"; done ;;
 esac
 `
-// uv: sync builds a venv (the locked zenoh, no direct_url), pip install records the wheel it installed
+// uv: sync builds a venv with uv.lock's zenoh (no direct_url); pip install eclipse-zenoh==<v> puts that one in its place
 const UV = `#!/bin/bash
 echo "W uv $*" >> $FAKE_LOG
 [ "$1" = --directory ] && { d=$2; shift 2; }
 case "$1" in
-  sync) site="$d/.venv/lib/python3.10/site-packages/eclipse_zenoh-1.10.2.dist-info"; mkdir -p "$d/.venv/bin" "$site" "$UV_CACHE_DIR"
-    printf '#!/bin/sh\\n' > "$d/.venv/bin/dimos"; rm -f "$site/direct_url.json" ;;
-  pip) wheel="\${@: -1}"; while [ $# -gt 0 ]; do [ "$1" = --python ] && py=$2; shift; done
-    site="$(dirname "$(dirname "$py")")/lib/python3.10/site-packages/eclipse_zenoh-1.10.2.dist-info"; mkdir -p "$site"
-    printf '{"url": "file://%s"}' "$wheel" > "$site/direct_url.json" ;;
+  sync) v=$(sed -n '/^name = "eclipse-zenoh"$/{n;s/^version = "\\(.*\\)"$/\\1/p;}' "$d/uv.lock")
+    rm -rf "$d"/.venv/lib/python3.10/site-packages/eclipse_zenoh-*.dist-info
+    mkdir -p "$d/.venv/bin" "$d/.venv/lib/python3.10/site-packages/eclipse_zenoh-$v.dist-info" "$UV_CACHE_DIR"
+    printf '#!/bin/sh\\n' > "$d/.venv/bin/dimos" ;;
+  pip) spec="\${@: -1}"; while [ $# -gt 0 ]; do [ "$1" = --python ] && py=$2; shift; done
+    site="$(dirname "$(dirname "$py")")/lib/python3.10/site-packages"; rm -rf "$site"/eclipse_zenoh-*.dist-info
+    mkdir -p "$site/eclipse_zenoh-\${spec#eclipse-zenoh==}.dist-info" ;;
 esac
 `
 // GOS's ssh / rsync to AOS (10.21.31.103) and NOS (10.21.31.106): their fake roots
@@ -159,7 +161,22 @@ echo private > "$f"; echo "ssh-ed25519 AAAAgos user@gos" > "$f.pub"
 
 type Board = { name: string; root: string; state: string; log: string }
 const CHECKOUT = "/var/opt/robot/data/dimos"
-const WHEEL = "/home/user/eclipse_zenoh-1.10.2-cp38-abi3-manylinux_2_28_aarch64.whl"
+const LOCK =
+    '[[package]]\nname = "eclipse-zenoh"\nversion = "1.10.1"\nsource = { registry = "https://pypi.org/simple" }\n'
+const SITE = ".venv/lib/python3.10/site-packages"
+const exists = (path: string) => {
+    try {
+        Deno.statSync(path)
+        return true
+    } catch {
+        return false
+    }
+}
+/** a venv's eclipse-zenoh: its dist-info names, and whether one came from a local wheel */
+const zenohIn = (venv: string) =>
+    [...Deno.readDirSync(`${venv}/${SITE}`)].filter((e) => e.name.startsWith("eclipse_zenoh-")).map((e) =>
+        `${e.name}${exists(`${venv}/${SITE}/${e.name}/direct_url.json`) ? " (local wheel)" : ""}`
+    )
 const MESH = "dimos/robot/deeprobotics/m20/assets/meshes/base_link.usdc"
 const MESH_BYTES = "PXR-USDC real mesh bytes\n"
 
@@ -218,12 +235,11 @@ Deno.test({
                 GIT_CONFIG_NOSYSTEM: "1",
                 HOME: dir,
             }
-            // GOS: uv and its Python, the patched wheel, and a dimos checkout whose mesh is a git-lfs pointer
+            // GOS: uv and its Python, and a dimos checkout whose mesh is a git-lfs pointer
             Deno.mkdirSync(`${gos.root}/home/user/.local/bin`, { recursive: true })
             Deno.writeTextFileSync(`${gos.root}/home/user/.local/bin/uv`, UV, { mode: 0o755 })
             Deno.mkdirSync(`${gos.root}/home/user/.local/share/uv/python/cpython-3.10/bin`, { recursive: true })
             Deno.writeTextFileSync(`${gos.root}/home/user/.local/share/uv/python/cpython-3.10/bin/python3`, "py")
-            Deno.writeTextFileSync(`${gos.root}${WHEEL}`, "wheel")
             const src = `${gos.root}${CHECKOUT}`
             Deno.mkdirSync(`${src}/dimos/robot/deeprobotics/m20/assets/meshes`, { recursive: true })
             Deno.mkdirSync(`${dir}/lfs`)
@@ -231,6 +247,7 @@ Deno.test({
             Deno.writeTextFileSync(`${src}/.gitattributes`, "*.usdc filter=lfs diff=lfs merge=lfs -text\n")
             Deno.writeTextFileSync(`${src}/README.md`, "dimos\n")
             Deno.writeTextFileSync(`${src}/.gitignore`, ".venv/\n")
+            Deno.writeTextFileSync(`${src}/uv.lock`, LOCK)
             await sh(src, gitEnv, "git", "init", "-q")
             for (
                 const [key, value] of [
@@ -251,10 +268,14 @@ Deno.test({
             Deno.writeTextFileSync(`${src}/${MESH}`, pointer)
             Deno.mkdirSync(`${src}/.venv/bin`, { recursive: true })
             Deno.writeTextFileSync(`${src}/.venv/bin/dimos`, "#!/bin/sh\n")
+            // an older setup's patched zenoh in the checkout's venv
+            const patched = `${src}/${SITE}/eclipse_zenoh-1.10.2.dist-info`
+            Deno.mkdirSync(patched, { recursive: true })
+            Deno.writeTextFileSync(`${patched}/direct_url.json`, '{"url": "file:///tmp/eclipse_zenoh-1.10.2.whl"}')
             // an uncommitted change rides along
             Deno.writeTextFileSync(`${src}/README.md`, "dimos, edited\n")
 
-            const params = { zenohWheel: WHEEL }
+            const params = {}
             const envOf = (board: Board) => ({
                 ...gitEnv,
                 M20_TEST_ROOT: board.root,
@@ -335,20 +356,16 @@ Deno.test({
 
             const first = await runOnce(1)
             assertEquals(first.applied, [...plan.map(([, id]) => id), "nos/dimos-host"])
-            // the boards got the real mesh, the wheel and the uncommitted change; NOS (bridge not running) the router
+            // the boards got the real mesh, uv.lock's zenoh and the uncommitted change; NOS (bridge not running) the router
             for (const board of [aos, nos]) {
                 const dest = `${board.root}/var/opt/robot/data/dimos_host`
                 assertEquals(Deno.readTextFileSync(`${dest}/${MESH}`), MESH_BYTES)
                 assertEquals(Deno.readTextFileSync(`${dest}/README.md`), "dimos, edited\n")
-                assertStringIncludes(
-                    Deno.readTextFileSync(
-                        `${dest}/.venv/lib/python3.10/site-packages/eclipse_zenoh-1.10.2.dist-info/direct_url.json`,
-                    ),
-                    WHEEL.split("/").pop()!,
-                )
+                assertEquals(zenohIn(dest), ["eclipse_zenoh-1.10.1.dist-info"])
                 assert(Deno.statSync(`${board.root}/home/user/.local/share/uv/python/cpython-3.10/bin/python3`).isFile)
             }
             assertEquals(Deno.readTextFileSync(`${src}/${MESH}`), MESH_BYTES)
+            assertEquals(zenohIn(src), ["eclipse_zenoh-1.10.1.dist-info"], "the patched wheel is still in the checkout")
             const writes = (board: Board) =>
                 first.writes.filter((l) => l.startsWith(`${board.name}: W systemctl`)).map((l) => l.split(": ")[1])
             assertEquals(writes(aos), [

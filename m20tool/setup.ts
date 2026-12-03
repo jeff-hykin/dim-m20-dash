@@ -51,11 +51,10 @@ export type SetupOptions = {
     laptopIface?: string
 } & HostOptions
 
-/** the dimos Host steps' parameters (main.ts's --dimos-checkout, --zenoh-wheel, --host-* flags) */
-export type HostOptions = Pick<Params, "dimosCheckout" | "zenohWheel" | "hostPlacement">
+/** the dimos Host steps' parameters (main.ts's --dimos-checkout, --host-* flags) */
+export type HostOptions = Pick<Params, "dimosCheckout" | "hostPlacement">
 const hostParams = (options: HostOptions): Params => ({
     dimosCheckout: options.dimosCheckout,
-    zenohWheel: options.zenohWheel,
     hostPlacement: options.hostPlacement,
 })
 
@@ -752,6 +751,7 @@ function dimosHostSteps(dog: Dog, params: Params): Step[] {
         boardStepOf(dog.gos, "gos/dimos-host", stepById("gos/dimos-host")!.title, () => params),
         boardStepOf(dog.aos, "aos/dimos-host", stepById("aos/dimos-host")!.title, () => params),
         nosHostStep(dog.nos, params),
+        boardStepOf(dog.gos, "gos/rust-switch", stepById("gos/rust-switch")!.title, () => params),
     ]
 }
 const DIMOS_HOST_STEPS = [
@@ -760,6 +760,7 @@ const DIMOS_HOST_STEPS = [
     "gos/dimos-host",
     "aos/dimos-host",
     "nos/dimos-host",
+    "gos/rust-switch",
 ]
 
 const boardOf = (dog: Dog, id: string) => id.startsWith("gos/") ? dog.gos : id.startsWith("aos/") ? dog.aos : dog.nos
@@ -776,6 +777,7 @@ const ROBOT_STEPS = [
     "aos/dimos-host-realtime",
     "aos/vendor-cpuset",
     "aos/ctrlmcu-hide-tailscale",
+    "aos/walking-policies",
 ]
 /** what `m20tool setup-step` runs on its own: those, the opt-in ones (never in setup), and the core pinning */
 export const SETUP_STEPS: { id: string; optIn?: boolean }[] = [

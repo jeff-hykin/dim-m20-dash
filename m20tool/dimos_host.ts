@@ -1,15 +1,4 @@
-// The dimos Hosts on the M20 (what dimos's onboard/install_dimos_host.sh did, which these steps replace). GOS stages the
-// checkout the blueprint root runs from at HOST_DEST (its venv built there once, so its absolute paths hold on every
-// board), then rsyncs checkout + venv + uv + uv's Python to AOS and NOS (no internet needed there, NOS has none; their
-// system Python 3.8 untouched). A Host only takes fragments built from its own revision, so each board gets exactly
-// the checkout, uncommitted changes included. GOS's own Host runs from the checkout itself (its full venv).
-//
-// Routers: every Host is its own zenoh router. AOS's only robot-LAN link is a ~5 MB/s USB adapter, so AOS and NOS link
-// over the gigabit lidar network (10.21.33.0/24) and NOS links to GOS over the robot LAN: AOS dials NOS's lidar-network
-// port 7448 (NOS's Host listens there in both modes), NOS dials GOS:7447, and AOS listens only on the lidar network.
-// NOS:7447 is the router everything else dials. In vendor mode the drdds-zenoh-bridge owns it and NOS's Host is
-// dimos-host.service on :7448; in rust mode (bridge stopped) NOS's Host is dimos-host-router.service on :7447. The two
-// units conflict; the one that fits whether the bridge runs now is enabled.
+// The dimos Hosts on the M20 (replacing dimos's install_dimos_host.sh): GOS stages the checkout, rsyncs it to AOS/NOS, each board runs a Host unit; README.md's "The dimos Hosts" has the routing.
 import type { Params } from "./board.ts"
 
 export const DIMOS_CHECKOUT = "/var/opt/robot/data/dimos"
@@ -28,11 +17,9 @@ export const UNIT_DIR = "/etc/systemd/system"
 
 export type HostName = "gos" | "aos" | "nos" | "nos-router"
 export const HOST_NAMES: HostName[] = ["gos", "aos", "nos", "nos-router"]
-/** where a Host runs: its cores (HOST__CPUS: the Host and its zenoh router), its fragments' cores before modules pin
- * themselves (HOST__FRAGMENT_CPUS, empty = every core), its nice level, and its zenoh rx worker threads (unset = zenoh's) */
+/** where a Host runs: HOST__CPUS, HOST__FRAGMENT_CPUS (empty = every core), nice level, zenoh rx threads (unset = zenoh's) */
 export type Placement = { cpus: string; fragmentCpus: string; nice: number; rxThreads?: number }
-/** install_dimos_host.sh's values; NOS's router on core 6 alone (dimSLAM takes 4-5, the Airy drivers 7: m20's
- * constants.py), at nice 0, with 4 rx threads. GOS: every core with dimSLAM on NOS (m20's default; on GOS: 0-3,6-7) */
+/** install_dimos_host.sh's values; NOS's router on core 6 alone (dimSLAM 4-5, Airy drivers 7), nice 0, 4 rx threads */
 export const DEFAULT_PLACEMENT: Record<HostName, Placement> = {
     gos: { cpus: "0-7", fragmentCpus: "", nice: 10 },
     aos: { cpus: "1-3", fragmentCpus: "", nice: 10 },
@@ -74,6 +61,9 @@ const LINKS: Record<Board, Link> = {
     },
     gos: { lanIp: "10.21.31.104", connect: "", tags: "board=gos,m20", port: 7447 },
 }
+
+/** GOS's own Host's router, which a `dimos run` on GOS dials */
+export const GOS_LOCAL_ROUTER = `tcp/127.0.0.1:${LINKS.gos.port}`
 
 /** loopback first (the Host's own fragments dial it), the robot LAN when the board listens there, the lidar network */
 const listen = (link: Link, port: number) =>
@@ -149,11 +139,7 @@ export function hostUnits(board: Board, p: Params): Record<string, string> {
     }
 }
 
-/**
- * NOS's dimos-host step in POSIX sh (NOS has no m20tool), run there over ssh (root for apply / revert). check and
- * revert-check print a "todo <what>" line per thing to do, or "missing <why>" when nothing is staged there yet. The
- * wanted unit: dimos-host-router when the bridge isn't running (rust mode), else dimos-host. `root` is for tests.
- */
+/** NOS's dimos-host step in POSIX sh (run over ssh): checks print "todo <what>" or "missing <why>"; the router unit when the bridge is off */
 export function nosHostShell(mode: "check" | "apply" | "revert-check" | "revert", p: Params, root = ""): string {
     const units = hostUnits("nos", p)
     const names = Object.keys(units)
@@ -220,14 +206,13 @@ export function nosHostShell(mode: "check" | "apply" | "revert-check" | "revert"
 
 export type HostFlags = {
     dimosCheckout?: string
-    zenohWheel?: string
     hostCpus?: string[]
     hostFragmentCpus?: string[]
     hostNice?: string[]
     routerRxThreads?: number
 }
 /** the CLI's `--host-cpus nos-router=6`-style flags as the steps' parameters */
-export function hostParamsFrom(flags: HostFlags): Pick<Params, "dimosCheckout" | "zenohWheel" | "hostPlacement"> {
+export function hostParamsFrom(flags: HostFlags): Pick<Params, "dimosCheckout" | "hostPlacement"> {
     const placement: NonNullable<Params["hostPlacement"]> = {}
     const each = (values: string[] | undefined, set: (name: HostName, value: string) => void) => {
         for (const value of values ?? []) {
@@ -245,5 +230,5 @@ export function hostParamsFrom(flags: HostFlags): Pick<Params, "dimosCheckout" |
     if (flags.routerRxThreads !== undefined) {
         of("nos-router").rxThreads = flags.routerRxThreads
     }
-    return { dimosCheckout: flags.dimosCheckout, zenohWheel: flags.zenohWheel, hostPlacement: placement }
+    return { dimosCheckout: flags.dimosCheckout, hostPlacement: placement }
 }

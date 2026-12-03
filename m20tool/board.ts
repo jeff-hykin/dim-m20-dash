@@ -25,8 +25,6 @@ export type Params = {
     aosWlanOnline?: boolean
     /** the dimos checkout on GOS the blueprint root runs from (dimos_host.ts DIMOS_CHECKOUT by default) */
     dimosCheckout?: string
-    /** a patched eclipse-zenoh wheel on GOS, installed into the Hosts' venvs (optional) */
-    zenohWheel?: string
     /** each dimos Host's placement, over dimos_host.ts DEFAULT_PLACEMENT */
     hostPlacement?: Partial<
         Record<
