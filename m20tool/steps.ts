@@ -35,7 +35,7 @@ import {
     UV_PYTHON,
 } from "./dimos_host.ts"
 import { MASK } from "./scripts.ts"
-import { extractPolicies, POLICY_DIR, RL_DEPLOY } from "./policies.ts"
+import { policies, POLICIES_ZIP, POLICY_DIR } from "./policies.ts"
 import { SWITCH_CONF, SWITCH_DIR, SWITCH_SCRIPTS, switchConfig } from "./switch.ts"
 
 export type BoardName = "GOS" | "AOS"
@@ -1987,50 +1987,28 @@ function dimosHost(board: BoardName): BoardStep {
 
 // ---------------------------------------------------------------------------------------------------- walking policies
 
-/** the policies rl_deploy carries, as the files they go to (read at check / apply time, on AOS) */
+/** the models in policies.zip, as the files they go to */
 const policyFiles = (): FileSpec[] =>
-    extractPolicies(Deno.readFileSync(at(RL_DEPLOY))).map((policy) => ({
-        path: `${POLICY_DIR}/${policy.file}`,
-        content: policy.bytes,
-        mode: 0o644,
-    }))
+    policies().map((policy) => ({ path: `${POLICY_DIR}/${policy.file}`, content: policy.bytes, mode: 0o644 }))
 
 const aosWalkingPolicies: BoardStep = {
     id: "aos/walking-policies",
     board: "AOS",
     title:
-        `AOS: the vendor walking policies (the ONNX models inside ${RL_DEPLOY}) read out into ${POLICY_DIR}, where dimos's M20 controller (--m20controller.policy-dir) loads them`,
+        `AOS: the M20 walking policies (15 ONNX models, board_files/${POLICIES_ZIP}) unpacked into ${POLICY_DIR}, where dimos's M20 controller (--m20controller.policy-dir) loads them`,
     root: true,
-    check: () => {
-        if (!exists(RL_DEPLOY)) {
-            const missing = `no rl_deploy at ${RL_DEPLOY} on AOS`
-            return Promise.resolve({ todos: [missing], data: { missing } })
-        }
-        const files = policyFiles()
-        return Promise.resolve({
-            todos: files.length ? filesDiffer(files) : [`no __policy_* models found in ${RL_DEPLOY}`],
-        })
-    },
+    check: () => Promise.resolve({ todos: filesDiffer(policyFiles()) }),
     actions: () => [{
         kind: "do",
         text:
-            `read each __policy_<name>_ ONNX model out of ${RL_DEPLOY} (its ELF symbol table) and write it as ${POLICY_DIR}/<name>.onnx (0644; only those missing or different)`,
-        run: () => {
-            const files = policyFiles()
-            if (!files.length) {
-                throw new Error(`no __policy_* models found in ${RL_DEPLOY}`)
-            }
-            files.forEach((f) => put(f.path, f.content, f.mode))
-        },
+            `unpack each model in ${POLICIES_ZIP} as ${POLICY_DIR}/<name>.onnx (0644; only those missing or different)`,
+        run: () => policyFiles().forEach((f) => put(f.path, f.content, f.mode)),
     }],
     revert: {
-        check: () =>
-            Promise.resolve(
-                exists(RL_DEPLOY) ? policyFiles().filter((f) => exists(f.path)).map((f) => `${f.path} is there`) : [],
-            ),
+        check: () => Promise.resolve(policyFiles().filter((f) => exists(f.path)).map((f) => `${f.path} is there`)),
         actions: () => [{
             kind: "do",
-            text: `remove the ${POLICY_DIR}/<name>.onnx files rl_deploy's models went to (those that are there)`,
+            text: `remove the ${POLICY_DIR}/<name>.onnx files of ${POLICIES_ZIP} (those that are there)`,
             run: () => removeFiles(policyFiles().map((f) => f.path)),
         }],
     },
