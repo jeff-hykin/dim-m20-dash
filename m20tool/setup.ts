@@ -44,7 +44,7 @@ import { nosHostShell } from "./dimos_host.ts"
 
 export type SetupOptions = {
     dryRun: boolean
-    wifiSsid?: string
+    wifiSsid?: string | true
     wifiPassword?: string
     /** ssh targets that override the search */
     gos?: string
@@ -969,7 +969,7 @@ export function sshConfigBlock(dog: Dog | null, tailscale: { gos?: string; aos?:
 }
 
 export async function setup(options: SetupOptions) {
-    let ssid = options.wifiSsid
+    let ssid = options.wifiSsid === true ? "" : options.wifiSsid
     let password = options.wifiPassword
     if (ssid === undefined) {
         ssid = (await $.prompt("Wi-Fi network for the dog to join (SSID; empty = don't change its Wi-Fi):", {

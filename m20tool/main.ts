@@ -149,7 +149,10 @@ const cli = new Command()
     .action(() => console.log(HELP))
     .command("setup", "Set up a dog from this computer (asks for the Wi-Fi to join; idempotent)")
     .option("--dry-run", "Run only the read-only checks; print every step and command, change nothing")
-    .option("--wifi-ssid <ssid:string>", 'The Wi-Fi network for the dog (skips the question; "" = leave Wi-Fi alone)')
+    .option(
+        "--wifi-ssid [ssid:string]",
+        "The Wi-Fi network for the dog (skips the question; with no value = leave Wi-Fi alone)",
+    )
     .option("--wifi-password <password:string>", "Its password (skips the question)")
     .option("--gos <target:string>", "ssh target for GOS (default: the cable, the internal address, then Tailscale)")
     .option("--aos <target:string>", "ssh target for AOS (default: 10.21.31.103, through GOS)")
