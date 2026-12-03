@@ -150,7 +150,13 @@ export function put(path: string, content: string | Uint8Array, mode: number, ow
         const { uid, gid } = user()
         Deno.chownSync(at(temp), uid, gid)
     }
-    Deno.renameSync(at(temp), at(path))
+    try {
+        Deno.renameSync(at(temp), at(path))
+    } catch (error) {
+        // a path that can't be replaced (a bind mount): no temp file left beside it
+        Deno.removeSync(at(temp))
+        throw error
+    }
     changedPaths.push(path)
     return true
 }

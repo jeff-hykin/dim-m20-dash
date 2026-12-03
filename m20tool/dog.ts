@@ -80,7 +80,8 @@ AP MODE (the hotspot) vs WI-FI
 
 COMMANDS
   m20tool setup                 set up a dog from this computer (asks for the Wi-Fi to join; safe to rerun;
-                                --dry-run shows every step and command and changes nothing)
+                                --dry-run shows every step and command and changes nothing; --skip <step-id> leaves
+                                one out)
   m20tool install-on-dog        install this m20tool on GOS and AOS (also the last step of setup)
   m20tool status | battery      read-only: what the robot reports (sends only basic_server's heartbeat)
   m20tool stand | direct | lie_down | dock | undock | stop     move the robot (see m20tool <command> --help)

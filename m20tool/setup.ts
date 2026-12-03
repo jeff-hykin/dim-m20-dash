@@ -51,6 +51,8 @@ export type SetupOptions = {
     gos?: string
     aos?: string
     laptopIface?: string
+    /** setup-step ids not to run */
+    skip?: string[]
 } & HostOptions
 
 /** the dimos Host steps' parameters (main.ts's --dimos-checkout, --host-* flags) */
@@ -62,6 +64,12 @@ const hostParams = (options: HostOptions): Params => ({
 
 type Check = { done: boolean; detail: string; skip?: boolean }
 export type Step = {
+    /** its setup-step id (what --skip names); laptop-only steps have none */
+    id?: string
+    /** steps whose change in this run makes this one run too (a dry run says "would run after" them) */
+    after?: string[]
+    /** later steps need it: setup stops when it fails (the others' failures are reported at the end) */
+    critical?: boolean
     title: string
     where: string
     check: () => Promise<Check>
@@ -305,6 +313,7 @@ function boardStepOf(
         },
     }
     return {
+        id,
         title,
         where: board.name,
         revert,
@@ -681,6 +690,7 @@ function nosChronyStep(nos: Board): Step {
         },
     })
     return {
+        id: "nos/chrony",
         ...step(
             `NOS: dimos's old chrony clock sync out of ${CHRONY_CONF} (its dimos-m20-clock block removed, the pools it commented out back; NOS gets no m20tool, so plain sh)`,
             "check",
@@ -723,6 +733,8 @@ function nosHostStep(nos: Board, params: Params): Step {
         },
     })
     return {
+        id: "nos/dimos-host",
+        after: ["gos/dimos-host-stage", "gos/dimos-host-sync"],
         ...step(
             "NOS: its dimos Host (dimos-host on :7448 beside the drdds bridge in vendor mode, dimos-host-router as the robot's :7447 router in rust mode; NOS gets no m20tool, so plain sh), restarted when its unit or the staged revision changed",
             "check",
@@ -764,17 +776,54 @@ function trustGos(dog: Dog): { plan: () => string[]; run: () => Promise<void> } 
 /** the dimos Hosts, as dimos's install_dimos_host.sh set them up: stage on GOS, copy to AOS / NOS, a Host unit on each */
 function dimosHostSteps(dog: Dog, params: Params): Step[] {
     const trust = trustGos(dog)
+    const stage = "gos/dimos-host-stage"
+    const sync = "gos/dimos-host-sync"
+    const guarded = (step: Step) => notUnderARun(dog, params, step)
     return [
-        boardStepOf(dog.gos, "gos/dimos-host-stage", stepById("gos/dimos-host-stage")!.title, () => params),
-        boardStepOf(dog.gos, "gos/dimos-host-sync", stepById("gos/dimos-host-sync")!.title, () => params, {
-            before: trust.run,
-            planExtra: trust.plan,
+        guarded(boardStepOf(dog.gos, stage, stepById(stage)!.title, () => params)),
+        guarded({
+            ...boardStepOf(dog.gos, sync, stepById(sync)!.title, () => params, {
+                before: trust.run,
+                planExtra: trust.plan,
+            }),
+            after: [stage],
         }),
-        boardStepOf(dog.gos, "gos/dimos-host", stepById("gos/dimos-host")!.title, () => params),
-        boardStepOf(dog.aos, "aos/dimos-host", stepById("aos/dimos-host")!.title, () => params),
-        nosHostStep(dog.nos, params),
+        guarded({
+            ...boardStepOf(dog.gos, "gos/dimos-host", stepById("gos/dimos-host")!.title, () => params),
+            after: [stage],
+        }),
+        guarded({
+            ...boardStepOf(dog.aos, "aos/dimos-host", stepById("aos/dimos-host")!.title, () => params),
+            after: [stage, sync],
+        }),
+        guarded(nosHostStep(dog.nos, params)),
         boardStepOf(dog.gos, "gos/rust-switch", stepById("gos/rust-switch")!.title, () => params),
     ]
+}
+
+export const RUN_IS_UP = "a dimos run is up; stop it first"
+
+/** `step`, but while a dimos run is up (gos/dimos-run) it refuses: its todo stays, so setup can't kill a live run */
+export function notUnderARun(dog: Pick<Dog, "gos">, params: Params, step: Step): Step {
+    const runUp = async () => (await boardStep(dog.gos, "gos/dimos-run", "check", params)).todos
+    return {
+        ...step,
+        check: async () => {
+            const check = await step.check()
+            if (check.done) {
+                return check
+            }
+            const up = await runUp()
+            return up.length ? { done: false, detail: `${RUN_IS_UP} (${up.join("; ")}); ${check.detail ?? ""}` } : check
+        },
+        apply: async () => {
+            const up = await runUp()
+            if (up.length) {
+                throw new Error(`${RUN_IS_UP} (${up.join("; ")})`)
+            }
+            await step.apply()
+        },
+    }
 }
 const DIMOS_HOST_STEPS = [
     "gos/dimos-host-stage",
@@ -870,7 +919,14 @@ export async function setupStep(
 
 // ---------------------------------------------------------------------------------------------------- running it
 
-export async function runStep(step: Step, dryRun: boolean): Promise<boolean> {
+/** one setup run's state: the steps to skip, and (in a dry run) those that would change something */
+export type Run = { skip: string[]; changing: Set<string> }
+
+export async function runStep(step: Step, dryRun: boolean, run?: Run): Promise<boolean> {
+    if (step.id && run?.skip.includes(step.id)) {
+        console.log(`[skip] ${step.title}\n       skipped (--skip ${step.id})`)
+        return true
+    }
     let check: Check
     try {
         check = await step.check()
@@ -878,13 +934,21 @@ export async function runStep(step: Step, dryRun: boolean): Promise<boolean> {
         console.log(redact(`[????] ${step.title}\n       can't check: ${(error as Error).message}`))
         return false
     }
-    const tag = check.skip ? "[skip]" : check.done ? "[done]" : "[todo]"
-    console.log(redact(`${tag} ${step.title}${check.detail ? `\n       ${check.detail}` : ""}`))
+    // a dry run changes nothing, so a step an earlier one's change would trigger still checks as done
+    const trigger = dryRun && check.done ? step.after?.find((id) => run?.changing.has(id)) : undefined
+    const tag = check.done && !trigger ? (check.skip ? "[skip]" : "[done]") : "[todo]"
+    const detail = trigger ? `would run after ${trigger} (its change makes this one run)` : check.detail
+    console.log(redact(`${tag} ${step.title}${detail ? `\n       ${detail}` : ""}`))
+    if (step.id && (!check.done || trigger)) {
+        run?.changing.add(step.id)
+    }
     if (dryRun) {
         const plan = step.plan()
         if (plan.length) {
             console.log(
-                `       ${check.done ? "already done: runs nothing. If it weren't, it would run" : "would run"}:`,
+                `       ${
+                    check.done && !trigger ? "already done: runs nothing. If it weren't, it would run" : "would run"
+                }:`,
             )
             plan.forEach((line) => console.log(redact(`         ${line}`)))
         }
@@ -902,6 +966,16 @@ export async function runStep(step: Step, dryRun: boolean): Promise<boolean> {
     const after = await step.check().catch((error) => ({ done: false, detail: (error as Error).message }))
     console.log(redact(after.done ? "       now done" : `       still not done: ${after.detail}`))
     return true
+}
+
+/** One of setup's steps; false only when setup has to stop: a step later ones need (critical) failed. Any other
+ * failure goes into `failed`, reported at the end, and setup carries on. */
+export async function attempt(step: Step, dryRun: boolean, run: Run, failed: string[]): Promise<boolean> {
+    if ((await runStep(step, dryRun, run)) || dryRun) {
+        return true
+    }
+    failed.push(step.id ?? step.title)
+    return !step.critical
 }
 
 /** m20tool + docs on GOS and AOS (install-on-dog) */
@@ -970,6 +1044,11 @@ export function sshConfigBlock(dog: Dog | null, tailscale: { gos?: string; aos?:
 }
 
 export async function setup(options: SetupOptions) {
+    const unknown = (options.skip ?? []).filter((id) => !stepById(id) && !SETUP_STEPS.some((s) => s.id === id))
+    if (unknown.length) {
+        console.error(`no setup step ${unknown.join(", ")} (m20tool setup-step lists them; so does setup's output)`)
+        return 2
+    }
     let ssid = options.wifiSsid === true ? "" : options.wifiSsid
     let password = options.wifiPassword
     if (ssid === undefined) {
@@ -1027,10 +1106,25 @@ async function stages(options: SetupOptions, ssid: string, password: string) {
         )
     }
 
+    const run: Run = { skip: options.skip ?? [], changing: new Set() }
+    const failed: string[] = []
+    const go = (step: Step) => attempt(step, options.dryRun, run, failed)
+    const finish = (stopped?: Step) => {
+        if (stopped) {
+            console.log(`\nstopped: the later steps need ${stopped.id ?? stopped.title}`)
+        }
+        if (failed.length) {
+            console.log(
+                `\n${failed.length} step(s) failed: ${failed.join(", ")} (rerun setup: each step is idempotent)`,
+            )
+        }
+        return failed.length ? 1 : 0
+    }
+
     console.log("\n== Phase 1 (any way in): keys, m20tool, docs, the robot's own fixes, then the direct-cable fallback")
     const phase1 = [
-        keyStep(dog.gos, pubkey),
-        keyStep(dog.aos, pubkey),
+        { ...keyStep(dog.gos, pubkey), critical: true },
+        { ...keyStep(dog.aos, pubkey), critical: true },
         keyStep(dog.nos, pubkey, true),
         ...installSteps(dog),
         denoStep(dog.gos),
@@ -1044,8 +1138,8 @@ async function stages(options: SetupOptions, ssid: string, password: string) {
         ),
     ]
     for (const step of phase1) {
-        if (!(await runStep(step, options.dryRun)) && !options.dryRun) {
-            return 1
+        if (!(await go(step))) {
+            return finish(step)
         }
     }
 
@@ -1079,12 +1173,15 @@ async function stages(options: SetupOptions, ssid: string, password: string) {
                     ?.rootKey
             },
         },
-        boardStepOf(
-            dog.gos,
-            "gos/trust-aos",
-            "GOS trusts AOS's root key (AOS's clock asks GOS)",
-            () => ({ aosRootKey: rootKey }),
-        ),
+        {
+            ...boardStepOf(
+                dog.gos,
+                "gos/trust-aos",
+                "GOS trusts AOS's root key (AOS's clock asks GOS)",
+                () => ({ aosRootKey: rootKey }),
+            ),
+            after: ["aos/time"],
+        },
         boardStepOf(dog.aos, "aos/time-start", "AOS: clock on real time (offset fetched from GOS)", () => ({})),
         boardStepOf(
             dog.aos,
@@ -1092,7 +1189,8 @@ async function stages(options: SetupOptions, ssid: string, password: string) {
             "AOS: the vendor's hotspot babysitter off (comments out loop_start_ap.sh in host_start.sh, after a backup; start.service stays: it also starts PTP and eth2)",
             () => ({}),
         ),
-        networkSafetyStep(dog),
+        // the Wi-Fi changes below rely on its fallback to the hotspot
+        { ...networkSafetyStep(dog), critical: true },
         boardStepOf(
             dog.aos,
             "aos/firewall",
@@ -1122,7 +1220,7 @@ async function stages(options: SetupOptions, ssid: string, password: string) {
     console.log(`\n== Phase 2 (over the direct cable)${dog.wired ? "" : `: you're on ${dog.how}, so checks only`}`)
     let pending = 0
     for (const step of phase2) {
-        if (!dog.wired && !options.dryRun) {
+        if (!dog.wired && !options.dryRun && !(step.id && run.skip.includes(step.id))) {
             const check = await step.check().catch((error) => ({ done: false, detail: (error as Error).message }))
             console.log(
                 redact(
@@ -1134,14 +1232,14 @@ async function stages(options: SetupOptions, ssid: string, password: string) {
             pending += check.done ? 0 : 1
             continue
         }
-        if (!(await runStep(step, options.dryRun)) && !options.dryRun) {
-            return 1
+        if (!(await go(step))) {
+            return finish(step)
         }
     }
     if (!dog.wired && (pending || options.dryRun)) {
         console.log(`\n${pending ? `${pending} step(s) left. ` : ""}${CABLE_INSTRUCTIONS}`)
         if (pending) {
-            return 0
+            return finish()
         }
     }
 
@@ -1156,5 +1254,5 @@ async function stages(options: SetupOptions, ssid: string, password: string) {
     console.log(
         sshConfigBlock(dog, { gos: await ip(dog.gos, "gos/tailscale-ip"), aos: await ip(dog.aos, "aos/tailscale-ip") }),
     )
-    return 0
+    return finish()
 }

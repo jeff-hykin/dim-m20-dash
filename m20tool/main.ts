@@ -185,6 +185,9 @@ const cli = new Command()
     .option("--gos <target:string>", "ssh target for GOS (default: the cable, the internal address, then Tailscale)")
     .option("--aos <target:string>", "ssh target for AOS (default: 10.21.31.103, through GOS)")
     .option("--laptop-iface <iface:string>", "This computer's interface with the direct cable (default: found)")
+    .option("--skip <step-id:string>", "Don't run this step (an id as setup-step lists them; repeatable)", {
+        collect: true,
+    })
     .option("--dimos-checkout <path:string>", "dimos Hosts: the dimos checkout on GOS the blueprint root runs from", {
         default: DIMOS_CHECKOUT,
     })

@@ -141,7 +141,12 @@ function authorizedKey(id: string, board: BoardName, title: string, key: (p: Par
         board,
         title,
         root: false,
-        check: (p) => Promise.resolve({ todos: key(p) && has(key(p)!) ? [] : ["key not in ~/.ssh/authorized_keys"] }),
+        check: (p) =>
+            Promise.resolve(
+                key(p)
+                    ? { todos: has(key(p)!) ? [] : ["key not in ~/.ssh/authorized_keys"] }
+                    : { todos: [], data: { missing: "no key to trust (the step that makes it was skipped)" } },
+            ),
         actions: (p) => [{
             kind: "do",
             text: `append the key to ${path} (~/.ssh mode 700, the file 600)`,
@@ -333,6 +338,35 @@ const TIME_LIVE = {
     offsetNow: () => Promise.resolve(clockTodo().length > 0),
 }
 
+/** a hand-made PTP setup's systemd drop-ins (not ours: e.g. m20time.conf, AOS's system clock copied to the PHC so
+ * AOS is the time master): their paths and ExecStarts, or null when there's none */
+function handMadePtp(): string | null {
+    const found: string[] = []
+    for (const unit of ["phc2sys", "ptp4l"]) {
+        const dir = `/etc/systemd/system/${unit}.service.d`
+        let names: string[] = []
+        try {
+            names = [...Deno.readDirSync(at(dir))].map((e) => e.name).filter((n) => n.endsWith(".conf")).sort()
+        } catch {
+            continue
+        }
+        for (const name of names.filter((n) => n !== "real-time.conf")) {
+            const start = (readText(`${dir}/${name}`) ?? "").split("\n").map((l) => l.trim())
+                .filter((l) => /^ExecStart=./.test(l)).at(-1)
+            if (start) {
+                found.push(`${dir}/${name} (${start.slice("ExecStart=".length)})`)
+            }
+        }
+    }
+    if (!found.length) {
+        return null
+    }
+    const master = found.some((f) => /phc2sys.*-s CLOCK_REALTIME/.test(f))
+        ? ": this board's clock is the time master"
+        : ""
+    return `a hand-made PTP setup is there${master}; not overriding it: ${found.join("; ")}`
+}
+
 function time(board: BoardName): BoardStep {
     const aos = board === "AOS"
     return {
@@ -342,7 +376,15 @@ function time(board: BoardName): BoardStep {
             ? "AOS: real time (asks GOS for the offset over ssh as root, so it gets a root ssh key)"
             : "GOS: real time (the robot's PTP time base stays as is; phc2sys gets an offset)",
         root: true,
-        check: async () => ({
+        check: async () => {
+            const handMade = handMadePtp()
+            return handMade ? { todos: [], data: { missing: handMade } } : await timeCheck()
+        },
+        // never over a hand-made setup, even run on its own (board-step ... apply)
+        actions: (p) => handMadePtp() ? [] : timeActions(p),
+    }
+    async function timeCheck() {
+        return {
             todos: [
                 ...filesDiffer(TIME_FILES(aos)),
                 ...stillThere("/usr/local/bin/phc2sys-real-time"),
@@ -354,8 +396,10 @@ function time(board: BoardName): BoardStep {
                 rootKey: aos ? readText("/root/.ssh/id_ed25519.pub")?.trim() : undefined,
                 live: await liveAnswers(TIME_LIVE),
             },
-        }),
-        actions: (p) => [
+        }
+    }
+    function timeActions(p: Params): Action[] {
+        return [
             {
                 kind: "do",
                 text:
@@ -401,7 +445,7 @@ function time(board: BoardName): BoardStep {
             onlyIf(p, "offsetNow", TIME_LIVE.offsetNow, "the clock is already on real time (the timer keeps it so)", [
                 sysMaybe("systemctl", "start", "real-time-offset.service"),
             ]),
-        ],
+        ]
     }
 }
 
@@ -411,12 +455,18 @@ const aosTimeStart: BoardStep = {
     board: "AOS",
     title: "AOS: clock on real time (offset fetched from GOS)",
     root: true,
-    check: async () => ({ todos: clockTodo(), data: { live: await liveAnswers({ offsetNow: TIME_LIVE.offsetNow }) } }),
-    actions: (p) => [
-        onlyIf(p, "offsetNow", TIME_LIVE.offsetNow, "the clock is already on real time", [
-            sysMaybe("systemctl", "start", "real-time-offset.service"),
-        ]),
-    ],
+    check: async () => {
+        const handMade = handMadePtp()
+        return handMade
+            ? { todos: [], data: { missing: handMade } }
+            : { todos: clockTodo(), data: { live: await liveAnswers({ offsetNow: TIME_LIVE.offsetNow }) } }
+    },
+    actions: (p) =>
+        handMadePtp() ? [] : [
+            onlyIf(p, "offsetNow", TIME_LIVE.offsetNow, "the clock is already on real time", [
+                sysMaybe("systemctl", "start", "real-time-offset.service"),
+            ]),
+        ],
 }
 
 function tailscale(board: BoardName): BoardStep {
@@ -503,6 +553,11 @@ function sameBinary(installed: string, running: string): boolean {
     }
 }
 
+/** what put() writes first, beside BOARD_BIN */
+const NEW_BIN = `${BOARD_BIN}.m20tool-new`
+/** `path` is a mount point of its own (a bind-mounted wrapper): it can't be renamed over */
+const bindMounted = async (path: string) => (await exec(["findmnt", "-n", "--mountpoint", at(path)])).code === 0
+
 function selfInstall(board: BoardName): BoardStep {
     return {
         id: `${board.toLowerCase()}/self-install`,
@@ -513,19 +568,31 @@ function selfInstall(board: BoardName): BoardStep {
             const version = (await exec([BOARD_BIN, "--version"])).stdout
             // this version, or byte for byte the m20tool running this check
             const same = version === `m20tool ${VERSION}` || sameBinary(BOARD_BIN, Deno.execPath())
-            return {
-                todos: [
-                    ...(same ? [] : [`${BOARD_BIN} is ${version || "missing"}, not ${VERSION}`]),
-                    ...(oldWrapper() ? [`${OLD_CLI} is the old m20 wrapper`] : []),
-                ],
-            }
+            const mounted = await bindMounted(BOARD_BIN)
+            const todos = [
+                ...(same || mounted ? [] : [`${BOARD_BIN} is ${version || "missing"}, not ${VERSION}`]),
+                ...(exists(NEW_BIN) ? [`a leftover ${NEW_BIN}`] : []),
+                ...(oldWrapper() ? [`${OLD_CLI} is the old m20 wrapper`] : []),
+            ]
+            return !todos.length && mounted && !same
+                ? { todos, data: { missing: `m20tool is bind-mounted (a wrapper); not replaced` } }
+                : { todos }
         },
         actions: () => [
             {
                 kind: "do",
-                text: `copy this m20tool to ${BOARD_BIN} (mode 755)`,
+                text: `remove a leftover ${NEW_BIN} (an earlier copy that couldn't replace it)`,
                 run: () => {
-                    if (Deno.execPath() !== BOARD_BIN) {
+                    if (exists(NEW_BIN)) {
+                        Deno.removeSync(at(NEW_BIN))
+                    }
+                },
+            },
+            {
+                kind: "do",
+                text: `copy this m20tool to ${BOARD_BIN} (mode 755), unless ${BOARD_BIN} is bind-mounted (a wrapper)`,
+                run: async () => {
+                    if (Deno.execPath() !== BOARD_BIN && !(await bindMounted(BOARD_BIN))) {
                         put(BOARD_BIN, Deno.readFileSync(at(Deno.execPath())), 0o755)
                     }
                 },
@@ -1598,6 +1665,46 @@ const STAGE_LIVE = (p: Params) => ({
     lfsCopy: () => Promise.resolve(lfsPointers(HOST_DEST).length > 0),
 })
 
+/** native build outputs (nix's result, result-*, cargo's target), as rsync patterns: never staged or synced. Each
+ * board keeps its own (they're deployed to each board, never built there); a GOS copy of them would go stale. */
+export const NATIVE_OUTPUTS = [
+    "/result",
+    "/result-*",
+    "/target/",
+    "/dimos/**/result",
+    "/dimos/**/result-*",
+    "/dimos/**/target/",
+]
+
+/** native build outputs in HOST_DEST (an older stage or a hand copy left them; git never puts them there) */
+async function nativeOutputs(): Promise<string[]> {
+    const found = await exec([
+        "find",
+        at(HOST_DEST),
+        "-path",
+        at(`${HOST_DEST}/.venv`),
+        "-prune",
+        "-o",
+        "(",
+        "-name",
+        "result",
+        "-o",
+        "-name",
+        "result-*",
+        "-o",
+        "(",
+        "-name",
+        "target",
+        "-type",
+        "d",
+        ")",
+        ")",
+        "-prune",
+        "-print",
+    ])
+    return found.stdout.split("\n").filter(Boolean)
+}
+
 /** the boards' copy of the checkout at HOST_DEST (uncommitted changes included), its venv built once on GOS */
 async function stageHost(p: Params) {
     const src = checkoutOf(p)
@@ -1717,6 +1824,9 @@ const gosDimosHostStage: BoardStep = {
                 ...(live.lfsCopy && !live.stage
                     ? [`${lfsPointers(HOST_DEST).length} M20 assets in ${HOST_DEST} are git-lfs pointers`]
                     : []),
+                ...((await nativeOutputs()).length
+                    ? [`${HOST_DEST} has native build outputs (stale binaries the sync would spread)`]
+                    : []),
             ],
             data: { live },
         }
@@ -1754,6 +1864,16 @@ const gosDimosHostStage: BoardStep = {
             {
                 kind: "do",
                 text:
+                    `remove native build outputs from ${HOST_DEST} (result, result-*, target: each board keeps its own binaries)`,
+                run: async () => {
+                    for (const path of await nativeOutputs()) {
+                        Deno.removeSync(path, { recursive: true })
+                    }
+                },
+            },
+            {
+                kind: "do",
+                text:
                     `(only if it isn't uv.lock's) ${UV} pip install --reinstall --no-deps --python ${HOST_DEST}/.venv/bin/python eclipse-zenoh==<uv.lock's>`,
                 run: async () => {
                     if (await live.zenohStaged()) {
@@ -1782,6 +1902,30 @@ const gosDimosHostStage: BoardStep = {
     },
 }
 
+/** Check only, for setup's guard: what says a dimos run is up (the switch scripts' tests: `dimos status` in the checkout
+ * shows a Run ID; the M20 controller runs here or on AOS). Setup won't stage, sync or restart a Host under a live run. */
+const gosDimosRun: BoardStep = {
+    id: "gos/dimos-run",
+    board: "GOS",
+    title: "GOS: no dimos run is up (staging, syncing or restarting a Host under one would kill it)",
+    root: false,
+    check: async (p) => {
+        const dimos = `${checkoutOf(p)}/.venv/bin/dimos`
+        const status = exists(dimos) ? (await exec([dimos, "status"])).stdout : ""
+        const aos = await sshTo(AOS_IP, "pgrep -x m20_controller_")
+        return {
+            todos: [
+                ...(/Run ID/.test(status) ? ["dimos status shows a run"] : []),
+                ...((await exec(["pgrep", "-x", "m20_controller_"])).code === 0
+                    ? ["m20_controller_module runs on GOS"]
+                    : []),
+                ...(aos.code === 0 && aos.stdout ? ["m20_controller_module runs on AOS"] : []),
+            ],
+        }
+    },
+    actions: () => [],
+}
+
 // GOS rsyncs to the boards as user, with its own key (setup puts it on AOS and NOS first: gos/user-key, aos/trust-gos)
 const SYNC_BOARDS: [string, string][] = [["AOS", AOS_IP], ["NOS", NOS_IP]]
 const SSH_OPTIONS = [
@@ -1799,7 +1943,17 @@ const SSH_OPTIONS = [
 const syncs = (ip: string): string[][] => [
     [at(UV), `user@${ip}:.local/bin/uv`],
     [`${at(UV_PYTHON)}/`, `user@${ip}:.local/share/uv/python/`],
-    ["--delete", "--exclude", "/logs", "--exclude", "/.env", `${at(HOST_DEST)}/`, `user@${ip}:${HOST_DEST}/`],
+    [
+        "--delete",
+        "--exclude",
+        "/logs",
+        "--exclude",
+        "/.env",
+        // each board's own native binaries: neither copied over nor deleted there
+        ...NATIVE_OUTPUTS.flatMap((pattern) => ["--exclude", pattern]),
+        `${at(HOST_DEST)}/`,
+        `user@${ip}:${HOST_DEST}/`,
+    ],
 ]
 /** those whose source is on GOS (uv may use a system Python: no uv Pythons) */
 const presentSyncs = (ip: string) => syncs(ip).filter((args) => exists(args.at(-2)!))
@@ -2181,6 +2335,7 @@ export const STEPS: BoardStep[] = [
     gosDimosHostStage,
     gosUserKey,
     gosDimosHostSync,
+    gosDimosRun,
     dimosHost("GOS"),
     dimosHost("AOS"),
     aosWalkingPolicies,
