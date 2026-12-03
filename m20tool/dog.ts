@@ -1,4 +1,6 @@
 // Facts about a Deep Robotics M20 (Lynx) and the way we set them up: addresses, logins, which board is which.
+import { registerSecret } from "./scripts.ts"
+
 export const VERSION = "0.3.19"
 export const REPO = "jeff-hykin/dim-m20-dash"
 export const RELEASE_TAG = `m20tool-v${VERSION}`
@@ -8,6 +10,21 @@ export const USER = "user"
 /** every board's login password, and AOS's sudo password: one apostrophe */
 export const BOARD_PASSWORD = "'"
 export const HOTSPOT_PASSWORD = "12345678"
+/** the passwords this run uses: the defaults above unless --board-password / --hotspot-password (usePasswords) */
+export const passwords = { board: BOARD_PASSWORD, hotspot: HOTSPOT_PASSWORD }
+/** the env var a laptop hands an overridden board password to an m20tool it runs on GOS through (never a command line) */
+export const BOARD_PASSWORD_ENV = "M20_BOARD_PASSWORD"
+/** This run's passwords: an override (registered, so it never prints) or the default. */
+export function usePasswords(board?: string, hotspot?: string) {
+    passwords.board = board || BOARD_PASSWORD
+    passwords.hotspot = hotspot || HOTSPOT_PASSWORD
+    // the defaults are public (m20tool help prints them), and masking every apostrophe would garble the output
+    for (const [value, fallback] of [[passwords.board, BOARD_PASSWORD], [passwords.hotspot, HOTSPOT_PASSWORD]]) {
+        if (value !== fallback) {
+            registerSecret(value)
+        }
+    }
+}
 export const GOS_IP = "10.21.31.104"
 export const AOS_IP = "10.21.31.103"
 export const NOS_IP = "10.21.31.106"
@@ -70,6 +87,8 @@ COMMANDS
   m20tool charge_reset                                     clear a charging task stuck in error (it keeps making the robot lie down)
   m20tool restart_basic_server                             restart the vendor's command hub on AOS (the legs keep standing)
   m20tool restart_rl_deploy --yes                          restart the vendor's walking controller on AOS (THE ROBOT DROPS)
+  A dog whose passwords were changed: every command takes --board-password <password> (default ${BOARD_PASSWORD}, the
+  boards' login and AOS's sudo) and --hotspot-password <password> (default ${HOTSPOT_PASSWORD}); an override never prints.
   The robot commands work on GOS and AOS with no arguments (basic_server is ${AOS_IP}); on a laptop they talk to
   ${AOS_IP} directly when it answers (hotspot), else run on GOS over ssh. --dry-run prints every frame, sends none.
 

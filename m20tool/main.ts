@@ -2,7 +2,20 @@
 import { Command } from "@cliffy/command"
 import { $ } from "dax"
 import { DEFAULT_HOST, REPORT_BASIC } from "../backend/basic_server.ts"
-import { DOCK_LOG, GOS_CABLE_IP, GOS_IP, HELP, TAILSCALE_GOS, USER, VERSION } from "./dog.ts"
+import {
+    BOARD_PASSWORD,
+    BOARD_PASSWORD_ENV,
+    DOCK_LOG,
+    GOS_CABLE_IP,
+    GOS_IP,
+    HELP,
+    HOTSPOT_PASSWORD,
+    passwords,
+    TAILSCALE_GOS,
+    usePasswords,
+    USER,
+    VERSION,
+} from "./dog.ts"
 import {
     AOS_SERVICES,
     type AosService,
@@ -72,6 +85,8 @@ async function overSsh(name: string, options: RobotOptions, extra: string[] = []
         return 1
     }
     const remote = ["m20tool", name, ...(options.foreground ? ["--foreground"] : []), ...extra].join(" ")
+    // an overridden board password goes over ssh's stdin into M20_BOARD_PASSWORD there, never on a command line
+    const forward = passwords.board !== BOARD_PASSWORD
     console.error(
         `(${
             extra.length || ["mode", "rust_on", "vendor_on"].includes(name)
@@ -79,7 +94,9 @@ async function overSsh(name: string, options: RobotOptions, extra: string[] = []
                 : "basic_server doesn't answer from here"
         }: running \`${remote}\` on GOS, ${gos.target})`,
     )
-    const result = await $`ssh ${sshArgs(gos, false)} ${remote}`.noThrow()
+    const command = forward ? `IFS= read -r ${BOARD_PASSWORD_ENV}; export ${BOARD_PASSWORD_ENV}; ${remote}` : remote
+    const ssh = $`ssh ${sshArgs(gos, false)} ${command}`.noThrow()
+    const result = await (forward ? ssh.stdinText(`${passwords.board}\n`) : ssh)
     if (result.code === 127) {
         console.error("m20tool isn't installed on GOS: m20tool install-on-dog")
     }
@@ -144,6 +161,17 @@ const cli = new Command()
     .name("m20tool")
     .version(VERSION)
     .description("Set up and operate a Deep Robotics M20 robot dog. `m20tool help` for the dog's addresses and logins.")
+    .globalOption(
+        "--board-password <password:string>",
+        `Every board's login and AOS's sudo password, for a dog where it was changed (default: ${BOARD_PASSWORD}; never printed)`,
+    )
+    .globalOption(
+        "--hotspot-password <password:string>",
+        `The dog's hotspot (AP mode) password, for a dog where it was changed (default: ${HOTSPOT_PASSWORD}; never printed)`,
+    )
+    .globalAction((options) =>
+        usePasswords(options.boardPassword ?? Deno.env.get(BOARD_PASSWORD_ENV), options.hotspotPassword)
+    )
     .action(() => console.log(HELP))
     .command("help", "How to connect to the M20: boards, addresses, passwords, the hotspot (AP mode), the commands")
     .action(() => console.log(HELP))
@@ -263,6 +291,7 @@ async function modeCommand(mode: Mode | null, options: { dryRun?: boolean; force
     }
     const exec = boardExec(
         here,
+        passwords.board,
         (target, command, stdin) =>
             run({ name: "GOS", target, sharedAddress: true }, command, { stdinText: stdin, timeoutSeconds: 120 }),
         (command, stdin) => localExec(["sh", "-c", command], stdin),
@@ -320,8 +349,26 @@ const SWITCH_HELP = {
     vendor_on: "Back from rust_on: stop the dimos run, start the vendor units (rl_deploy walks). The dog must be down",
 }
 
-/** GOS's rust_on.sh / vendor_on.sh (setup's gos/rust-switch): run there, a laptop runs them on GOS over ssh */
-async function switchCommand(name: "rust_on" | "vendor_on", args: string[]): Promise<number> {
+/** rust_on's raw args without --board-password / --hotspot-password (cliffy leaves raw args alone), applying those */
+function takePasswords(args: string[]): string[] {
+    const found: Record<string, string> = {}
+    const rest: string[] = []
+    for (let i = 0; i < args.length; i++) {
+        const [flag, inline] = args[i].split(/=(.*)/s)
+        if (flag === "--board-password" || flag === "--hotspot-password") {
+            found[flag] = inline ?? args[++i] ?? ""
+        } else {
+            rest.push(args[i])
+        }
+    }
+    usePasswords(found["--board-password"] ?? passwords.board, found["--hotspot-password"] ?? passwords.hotspot)
+    return rest
+}
+
+/** GOS's rust_on.sh / vendor_on.sh (setup's gos/rust-switch): run there, a laptop runs them on GOS over ssh. An
+ * overridden board password reaches the scripts as M20_BOARD_PASSWORD (config.sh's PW otherwise). */
+async function switchCommand(name: "rust_on" | "vendor_on", rawArgs: string[]): Promise<number> {
+    const args = takePasswords(rawArgs)
     if (args.some((arg) => arg === "--help" || arg === "-h")) {
         console.log(`m20tool ${name}${name === "rust_on" ? " [dimos run m20 args...]" : ""}: ${SWITCH_HELP[name]}`)
         return 0
@@ -341,7 +388,10 @@ async function switchCommand(name: "rust_on" | "vendor_on", args: string[]): Pro
         console.error(`no ${script}: m20tool setup-step gos/rust-switch`)
         return 1
     }
-    return (await new Deno.Command("bash", { args: [script, ...args] }).spawn().status).code
+    const env: Record<string, string> = passwords.board === BOARD_PASSWORD
+        ? {}
+        : { [BOARD_PASSWORD_ENV]: passwords.board }
+    return (await new Deno.Command("bash", { args: [script, ...args], env }).spawn().status).code
 }
 
 cli.command(

@@ -3,6 +3,7 @@
 // outlives rl_deploy's stop; the bridge is up before rl_deploy starts), persistence (disable + mask), idempotence,
 // the saved vendor states, the robot check and dry runs.
 import { assert, assertEquals } from "@std/assert"
+import { BOARD_PASSWORD } from "./dog.ts"
 import {
     boardExec,
     type BoardName,
@@ -251,6 +252,7 @@ Deno.test("boardExec: this board runs locally, the others over ssh as user; root
     const calls: string[] = []
     const exec = boardExec(
         "GOS",
+        BOARD_PASSWORD,
         (target, command, stdin) => {
             calls.push(`ssh ${target} ${command} <${JSON.stringify(stdin)}`)
             return Promise.resolve({ code: 0, stdout: "", stderr: "" })
@@ -268,4 +270,12 @@ Deno.test("boardExec: this board runs locally, the others over ssh as user; root
         `ssh user@10.21.31.106 sudo -S -p '' sh -c 'echo '\\''x'\\''' <"'\\n"`,
         `ssh user@10.21.31.103 true <undefined`,
     ])
+    // --board-password: sudo gets that instead
+    const overridden: string[] = []
+    const record = (command: string, stdin?: string) => {
+        overridden.push(`${command} <${JSON.stringify(stdin)}`)
+        return Promise.resolve({ code: 0, stdout: "", stderr: "" })
+    }
+    await boardExec("GOS", "hunter2", (_target, command, stdin) => record(command, stdin), record)("NOS", "true", true)
+    assertEquals(overridden, [`sudo -S -p '' sh -c 'true' <"hunter2\\n"`])
 })

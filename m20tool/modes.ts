@@ -11,7 +11,7 @@
 // What each unit was (enabled / disabled) before the first switch is saved on its board in VENDOR_STATE_FILE, so
 // vendor_mode puts back that, not a guess.
 import { CHARGE, CHARGE_CHARGING, CHARGE_ON_DOCK, MOTION } from "../backend/basic_server.ts"
-import { AOS_IP, BOARD_PASSWORD, GOS_IP, NOS_IP, USER } from "./dog.ts"
+import { AOS_IP, GOS_IP, NOS_IP, USER } from "./dog.ts"
 import type { Board, RunResult } from "./remote.ts"
 export type BoardName = Board["name"]
 
@@ -271,15 +271,17 @@ export async function switchMode(
     return 0
 }
 
-/** On the boards: the board itself runs locally, the others over ssh as `user` (the boards' keys to each other). */
+/** On the boards: the board itself runs locally, the others over ssh as `user` (the boards' keys to each other); root
+ * through sudo, `password` (the board password) on its stdin. */
 export function boardExec(
     here: BoardName | null,
+    password: string,
     run: (target: string, command: string, stdin?: string) => Promise<RunResult>,
     local: (command: string, stdin?: string) => Promise<RunResult>,
 ): Exec {
     return (board, command, root) => {
         const wrapped = root ? `sudo -S -p '' sh -c '${command.replaceAll("'", "'\\''")}'` : command
-        const stdin = root ? `${BOARD_PASSWORD}\n` : undefined
+        const stdin = root ? `${password}\n` : undefined
         return board === here ? local(wrapped, stdin) : run(`${USER}@${BOARD_IPS[board]}`, wrapped, stdin)
     }
 }

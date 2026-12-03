@@ -7,6 +7,8 @@ import { UntarStream } from "@std/tar/untar-stream"
 import { MASK } from "./scripts.ts"
 
 export type Params = {
+    /** every board's login and AOS's sudo password (the laptop's --board-password; remote.ts boardStep adds it) */
+    boardPassword?: string
     /** this computer's ssh public key */
     pubkey?: string
     ssid?: string

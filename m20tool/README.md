@@ -17,7 +17,7 @@ direct cable.
 
 | Command                                            | What                                                                                                                                                                                                     |
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `m20tool help`                                     | boards, addresses, passwords, ways in, AP mode vs Wi-Fi                                                                                                                                                  |
+| `m20tool help`                                     | boards, addresses, passwords (and their overrides), ways in, AP mode vs Wi-Fi                                                                                                                            |
 | `m20tool setup [--dry-run]`                        | set a dog up from a laptop (below); asks for the Wi-Fi to join first                                                                                                                                     |
 | `m20tool install-on-dog [--dry-run]`               | install this m20tool and the docs on GOS and AOS                                                                                                                                                         |
 | `m20tool setup-step [<id>] [--revert] [--dry-run]` | one setup step on its own (check first), or undo it; no id lists them (below)                                                                                                                            |
@@ -35,11 +35,21 @@ direct cable.
 | `m20tool rust_on [dimos run m20 args...]`          | GOS's switch: vendor units stopped (not across reboots), NOS's Host as the router, the Hosts restarted, `dimos run m20` with dimos's controller walking (below)                                          |
 | `m20tool vendor_on`                                | back from `rust_on`: the dimos run stopped, the vendor units started (rl_deploy walks)                                                                                                                   |
 
-The robot commands talk to the vendor's basic_server on AOS (UDP 10.21.31.103:30000, TCP 30001 for the usage mode),
-through `../backend/basic_server.ts`, the same protocol code M20 Ctrl uses. On GOS and AOS they need no arguments. On a
-laptop they go straight to 10.21.31.103 when it answers (the dog's hotspot), else run the same command on GOS over ssh
-(the cable, 10.21.31.104, then Tailscale `m20-gos`). `--host` / `M20_HOST` pick the address; `--dry-run` prints every
-frame (address, port, JSON, header) and sends nothing. `status` and `battery` send only the heartbeat.
+Every command also takes these, for a dog whose passwords were changed (the defaults are every M20's):
+
+| Option                          | Default    | What                                                                                                                                          |
+| ------------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--board-password <password>`   | `'`        | every board's login and AOS's / NOS's sudo: ssh before our key is there, the board steps' sudo, `rust_on` / `vendor_on`, the restart commands |
+| `--hotspot-password <password>` | `12345678` | the dog's hotspot (AP mode) password, as the instructions print it (m20tool never joins the hotspot itself)                                   |
+
+An override never prints (plans, dry runs, logs and errors show `********`). It reaches a board only over ssh's stdin:
+the board steps get it in their JSON parameters, a command a laptop runs on GOS over ssh (`rust_mode`, `rust_on`, ...)
+gets it as `M20_BOARD_PASSWORD`, and setup's `gos/rust-switch` writes it into the switch scripts' `config.sh` (0600).
+(UDP 10.21.31.103:30000, TCP 30001 for the usage mode), through `../backend/basic_server.ts`, the same protocol code M20
+Ctrl uses. On GOS and AOS they need no arguments. On a laptop they go straight to 10.21.31.103 when it answers (the
+dog's hotspot), else run the same command on GOS over ssh (the cable, 10.21.31.104, then Tailscale `m20-gos`). `--host`
+/ `M20_HOST` pick the address; `--dry-run` prints every frame (address, port, JSON, header) and sends nothing. `status`
+and `battery` send only the heartbeat.
 
 A port of the Python `m20` CLI, keeping its sequences and gotchas: the robot resets its usage mode to regular (and the
 gait to Basic) on every sit->stand and on undock, so the mode is set after standing; the axis command's floats go out as

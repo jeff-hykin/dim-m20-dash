@@ -10,7 +10,7 @@ ip_of() { case $1 in AOS) echo "$AOS" ;; NOS) echo "$NOS" ;; esac; }
 SSH=(ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10)
 on() {
     local cmd="$2"
-    [ "${3:-}" = root ] && cmd="echo \"$PW\" | sudo -S -p '' bash -c $(printf '%q' "$2")"
+    [ "${3:-}" = root ] && cmd="printf '%s\\n' $(printf '%q' "$PW") | sudo -S -p '' bash -c $(printf '%q' "$2")"
     if [ "$1" = GOS ]; then bash -c "$cmd"; else "${SSH[@]}" "user@$(ip_of "$1")" "$cmd"; fi
 }
 dimos_up() { "$CHECKOUT/.venv/bin/dimos" status 2>/dev/null | grep -q 'Run ID'; }

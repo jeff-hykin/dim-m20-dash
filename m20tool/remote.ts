@@ -4,7 +4,7 @@
 // (`umask 077; cat > /tmp/...; chmod 700 /tmp/...`) and `/usr/local/bin/m20tool --version`. Before our key is on a
 // board, ssh gets the board password from a throwaway SSH_ASKPASS script.
 import { $ } from "dax"
-import { BOARD_BIN, BOARD_PASSWORD, VERSION } from "./dog.ts"
+import { BOARD_BIN, passwords, VERSION } from "./dog.ts"
 import { redact } from "./scripts.ts"
 import { RESULT_PREFIX } from "./board_step.ts"
 import type { Params } from "./board.ts"
@@ -28,13 +28,10 @@ export const describe = (board: Board): string =>
     board.via ? `${board.target} via ${describe(board.via)}` : board.target
 
 let askpassDir: string | null = null
-/** a script that prints the board password, for SSH_ASKPASS (removed at exit) */
+/** a script that prints the board password, for SSH_ASKPASS (written on each use, removed at exit) */
 function askpass(): string {
     if (!askpassDir) {
         askpassDir = Deno.makeTempDirSync({ prefix: "m20tool-" })
-        const path = `${askpassDir}/askpass`
-        Deno.writeTextFileSync(path, `#!/bin/sh\nprintf '%s\\n' '${BOARD_PASSWORD.replaceAll("'", "'\\''")}'\n`)
-        Deno.chmodSync(path, 0o700)
         globalThis.addEventListener("unload", () => {
             try {
                 Deno.removeSync(askpassDir!, { recursive: true })
@@ -43,7 +40,12 @@ function askpass(): string {
             }
         })
     }
-    return `${askpassDir}/askpass`
+    const path = `${askpassDir}/askpass`
+    Deno.writeTextFileSync(path, `#!/bin/sh\nprintf '%s\\n' '${passwords.board.replaceAll("'", "'\\''")}'\n`, {
+        mode: 0o700,
+    })
+    Deno.chmodSync(path, 0o700)
+    return path
 }
 
 function hostKeyOptions(board: Board): string[] {
@@ -159,7 +161,8 @@ export async function cleanupRunners() {
     }
 }
 
-/** Runs a board step's check or apply on `board` (its m20tool); the parameters go over stdin. */
+/** Runs a board step's check or apply on `board` (its m20tool); the parameters (and the board password, for its sudo
+ * and the steps that ssh on) go over stdin. */
 export async function boardStep(
     board: Board,
     id: string,
@@ -168,7 +171,7 @@ export async function boardStep(
 ): Promise<CheckResult> {
     const changes = mode === "apply" || mode === "revert"
     const result = await run(board, `${board.runner} board-step ${id} ${mode}`, {
-        stdinText: JSON.stringify(params),
+        stdinText: JSON.stringify({ ...params, boardPassword: passwords.board }),
         timeoutSeconds: changes ? 900 : 120,
     })
     if (result.code === 255) {
@@ -203,7 +206,17 @@ export async function upload(board: Board, localPath: string, name: string): Pro
     return remote
 }
 
-/** `tailscale up` on the board with the terminal attached (its login link); its exit code. */
+/** `tailscale up` on the board with the terminal attached (its login link); its exit code. The terminal is ssh's stdin,
+ * so the board password (for its sudo) goes first into a 0600 file there, which board-step reads and deletes. */
 export async function tailscaleUp(board: Board): Promise<number> {
-    return (await $`ssh -t ${sshArgs(board)} ${board.runner!} board-step tailscale-up ${board.name}`.noThrow()).code
+    const input = `/tmp/m20tool-in-${random()}`
+    const sent = await run(board, `${board.runner} board-step receive ${input}`, {
+        stdinText: JSON.stringify({ boardPassword: passwords.board }),
+        timeoutSeconds: 60,
+    })
+    if (sent.code !== 0) {
+        throw new Error(`can't reach ${board.name} (${describe(board)}): ${sent.stderr || sent.stdout}`)
+    }
+    return (await $`ssh -t ${sshArgs(board)} ${board.runner!} board-step tailscale-up ${board.name} --input ${input}`
+        .noThrow()).code
 }

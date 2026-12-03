@@ -4,6 +4,7 @@ import { RUST_RUN_ARGS, SWITCH_CONF, SWITCH_DIR, SWITCH_SCRIPTS, SWITCH_UNITS, s
 import { VENDOR_UNITS } from "./modes.ts"
 import { POLICY_DIR } from "./policies.ts"
 import { STAGED_REVISION } from "./dimos_host.ts"
+import { BOARD_PASSWORD } from "./dog.ts"
 
 const here = new URL(".", import.meta.url).pathname
 const MAIN = `${here}main.ts`
@@ -16,7 +17,7 @@ case "\${host#*@}" in 10.21.31.103) b=AOS ;; 10.21.31.106) b=NOS ;; *) exit 255 
 FAKE_BOARD=$b exec bash -c "$cmd"`,
     sudo: `#!/bin/bash
 while [ "\${1:-}" != "\${1#-}" ]; do [ "$1" = -p ] && shift; shift; done
-cat > /dev/null; exec "$@"`,
+cat >> $FAKE/sudo_stdin; exec "$@"`,
     systemctl: `#!/bin/bash
 b=\${FAKE_BOARD:-GOS}; d=$FAKE/units/$b; mkdir -p $d
 cmd=$1; shift
@@ -69,7 +70,7 @@ async function stagedRevision(dog: Dog) {
     return `${commit}+${[...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 8)}`
 }
 
-async function makeDog(): Promise<Dog> {
+async function makeDog(password = BOARD_PASSWORD): Promise<Dog> {
     const dir = Deno.makeTempDirSync({ prefix: "m20switch-" })
     Deno.mkdirSync(`${dir}/bin`)
     for (const [name, text] of Object.entries(FAKES)) {
@@ -103,7 +104,7 @@ async function makeDog(): Promise<Dog> {
     }
     Deno.writeTextFileSync(
         moved(`${SWITCH_DIR}/config.sh`),
-        switchConfig(checkout).replaceAll("'/home/user/", `'${dir}/home/user/`).replaceAll(
+        switchConfig(checkout, password).replaceAll("'/home/user/", `'${dir}/home/user/`).replaceAll(
             "'/var/opt/",
             `'${dir}/var/opt/`,
         ),
@@ -135,7 +136,7 @@ const log = (dog: Dog) => {
 const runArgs = (dog: Dog) => Deno.readTextFileSync(`${dog.dir}/run_args`).trim().split("\n")
 
 Deno.test("switch: config.sh has rust_mode's units but ctrlmcu, in its order, and the run args", () => {
-    const config = switchConfig("/var/opt/robot/data/dimos")
+    const config = switchConfig("/var/opt/robot/data/dimos", BOARD_PASSWORD)
     assertEquals(SWITCH_UNITS.length, VENDOR_UNITS.length - 1)
     assert(!config.includes("ctrlmcu"))
     assertStringIncludes(config, `UNITS=(\n${SWITCH_UNITS.map((u) => `    "${u.board} ${u.unit}"`).join("\n")}\n)`)
@@ -257,5 +258,28 @@ Deno.test("gos/rust-switch: installs the scripts and config.sh, writes switch.co
         assertEquals(Deno.readTextFileSync(`${root}${SWITCH_CONF}`), "MAP_FILE=/mine.mcap\n")
     } finally {
         Deno.removeSync(root, { recursive: true })
+    }
+})
+
+Deno.test("rust_on / vendor_on: sudo on every board gets the board password: the default, setup's --board-password in config.sh, or M20_BOARD_PASSWORD", async () => {
+    const odd = `p"a$s 'w\\d`
+    const sudoGot = (dog: Dog) => [...new Set(Deno.readTextFileSync(`${dog.dir}/sudo_stdin`).trim().split("\n"))]
+    for (
+        const [configured, env, expected] of [
+            [BOARD_PASSWORD, {}, BOARD_PASSWORD],
+            [odd, {}, odd],
+            [BOARD_PASSWORD, { M20_BOARD_PASSWORD: odd }, odd],
+        ] as const
+    ) {
+        const dog = await makeDog(configured)
+        try {
+            const on = await sh(dog.dir, { ...dog.env, ...env }, "bash", `${dog.dir}${SWITCH_DIR}/rust_on.sh`)
+            assertEquals(on.code, 0, on.stdout + on.stderr)
+            assertEquals(sudoGot(dog), [expected])
+            // and the sudo'd commands ran (NOS's handler stopped)
+            assert(![...Deno.readDirSync(`${dog.dir}/units/NOS`)].some((e) => e.name === "handler.service"))
+        } finally {
+            Deno.removeSync(dog.dir, { recursive: true })
+        }
     }
 })

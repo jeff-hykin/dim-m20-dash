@@ -1,5 +1,5 @@
 // m20tool rust_on / vendor_on: GOS's switch scripts (board_files/gos/switch) between the vendor stack and a rust `dimos run m20`, and their config.
-import { AOS_IP, BOARD_PASSWORD, NOS_IP } from "./dog.ts"
+import { AOS_IP, BOARD_PASSWORD_ENV, NOS_IP } from "./dog.ts"
 import { GOS_LOCAL_ROUTER, STAGED_REVISION } from "./dimos_host.ts"
 import { VENDOR_UNITS } from "./modes.ts"
 import { POLICY_DIR } from "./policies.ts"
@@ -28,8 +28,9 @@ export const SWITCH_UNITS = VENDOR_UNITS.filter((u) => u.unit !== "ctrlmcu.servi
 
 const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`
 
-/** config.sh, which common.sh sources: everything board- or setup-specific */
-export function switchConfig(checkout: string): string {
+/** config.sh, which common.sh sources: everything board- or setup-specific. `password`: the boards' (setup's
+ * --board-password), which a rust_on / vendor_on --board-password overrides through M20_BOARD_PASSWORD */
+export function switchConfig(checkout: string, password: string): string {
     return [
         "# written by m20tool setup (gos/rust-switch); your own settings go in USER_CONF",
         `CHECKOUT=${quote(checkout)}`,
@@ -39,7 +40,8 @@ export function switchConfig(checkout: string): string {
         `USER_CONF=${quote(SWITCH_CONF)}`,
         `LOG_DIR=${quote(SWITCH_LOGS)}`,
         `AOS=${AOS_IP}; NOS=${NOS_IP}`,
-        `PW=${quote(BOARD_PASSWORD)}`,
+        `PW=${quote(password)}`,
+        `if [ -n "\${${BOARD_PASSWORD_ENV}:-}" ]; then PW=$${BOARD_PASSWORD_ENV}; fi`,
         `RUN_ARGS=(${RUST_RUN_ARGS.map(quote).join(" ")})`,
         "# vendor units in stop order (vendor_on starts them in reverse)",
         "UNITS=(",

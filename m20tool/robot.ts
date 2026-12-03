@@ -39,7 +39,7 @@ import {
     USAGE_NAVIGATION,
     USAGE_REGULAR,
 } from "../backend/basic_server.ts"
-import { AOS_IP, BOARD_PASSWORD, NOS_IP, USER } from "./dog.ts"
+import { AOS_IP, NOS_IP, passwords, USER } from "./dog.ts"
 import { run } from "./remote.ts"
 
 export class Fail extends Error {}
@@ -567,7 +567,7 @@ export async function chargeReset(link: Link) {
         return
     }
     const nos = { name: "NOS", target: `${USER}@${NOS_IP}`, sharedAddress: true } as const
-    const restarted = await run(nos, restart, { stdinText: `${BOARD_PASSWORD}\n`, timeoutSeconds: 30 })
+    const restarted = await run(nos, restart, { stdinText: `${passwords.board}\n`, timeoutSeconds: 30 })
     if (restarted.code !== 0) {
         throw new Fail(
             `the charging stop didn't clear it, and restarting charge_manager on NOS failed: ${restarted.stderr}`,
@@ -606,7 +606,7 @@ export async function restartAosService(service: AosService, dryRun: boolean, ou
         return
     }
     const aos = { name: "AOS", target: `${USER}@${AOS_IP}`, sharedAddress: true } as const
-    const restarted = await run(aos, restart, { stdinText: `${BOARD_PASSWORD}\n`, timeoutSeconds: 60 })
+    const restarted = await run(aos, restart, { stdinText: `${passwords.board}\n`, timeoutSeconds: 60 })
     if (restarted.code !== 0) {
         throw new Fail(`restarting ${unit} on AOS failed: ${restarted.stderr || restarted.stdout}`)
     }

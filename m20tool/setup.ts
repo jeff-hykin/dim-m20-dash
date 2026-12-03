@@ -10,12 +10,13 @@
 import { $ } from "dax"
 import {
     AOS_IP,
-    BOARD_PASSWORD,
     CABLE_INSTRUCTIONS,
     GOS_CABLE_IP,
     GOS_IP,
+    HOTSPOT_PASSWORD,
     LAPTOP_CABLE_IP,
     NOS_IP,
+    passwords,
     TAILSCALE_AOS,
     TAILSCALE_GOS,
     USER,
@@ -647,7 +648,7 @@ async function onNos(nos: Board, command: string, root: boolean, timeoutSeconds 
     const result = await run(
         nos,
         root ? `sudo -S -p '' sh -c '${command.replaceAll("'", "'\\''")}'` : command,
-        { stdinText: root ? `${BOARD_PASSWORD}\n` : undefined, timeoutSeconds },
+        { stdinText: root ? `${passwords.board}\n` : undefined, timeoutSeconds },
     )
     if (result.code === 255) {
         return null
@@ -1003,7 +1004,9 @@ async function stages(options: SetupOptions, ssid: string, password: string) {
             `\nCan't reach GOS (tried ${GOS_CABLE_IP}, ${GOS_IP}, ${TAILSCALE_GOS}). Join the dog's hotspot first (see m20tool help:`,
         )
         console.log(
-            `"CA9B_NO.<n>_5G", password 12345678, then: sudo route -n add -net 10.21.31.0/24 10.21.41.1), then rerun.`,
+            `"CA9B_NO.<n>_5G", password ${
+                passwords.hotspot === HOTSPOT_PASSWORD ? HOTSPOT_PASSWORD : "<your --hotspot-password>"
+            }, then: sudo route -n add -net 10.21.31.0/24 10.21.41.1), then rerun.`,
         )
         return 1
     }

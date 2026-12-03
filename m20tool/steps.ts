@@ -1813,6 +1813,8 @@ const rsync = (args: string[], dryRun = false) =>
         `ssh ${SSH_OPTIONS.join(" ")}`,
         ...args,
     ])
+/** the board password the laptop sent (--board-password), else the default */
+const boardPasswordOf = (p: Params) => p.boardPassword ?? BOARD_PASSWORD
 const sshTo = (ip: string, command: string, stdin?: string) =>
     exec(["ssh", ...SSH_OPTIONS, `user@${ip}`, command], stdin)
 
@@ -1868,7 +1870,7 @@ const gosDimosHostSync: BoardStep = {
         }
         return { todos }
     },
-    actions: () =>
+    actions: (p) =>
         SYNC_BOARDS.flatMap(([name, ip]) => [
             {
                 kind: "do" as const,
@@ -1878,7 +1880,7 @@ const gosDimosHostSync: BoardStep = {
                     const r = await sshTo(
                         ip,
                         `sudo -S -p '' install -d -o user -g user ${HOST_DEST} && mkdir -p .local/bin .local/share/uv/python`,
-                        `${BOARD_PASSWORD}\n`,
+                        `${boardPasswordOf(p)}\n`,
                     )
                     if (r.code !== 0) {
                         throw new Error(`${name}: ${r.stderr || r.stdout || `ssh exit ${r.code}`}`)
@@ -2018,7 +2020,8 @@ const aosWalkingPolicies: BoardStep = {
 
 const switchFiles = (p: Params): FileSpec[] => [
     ...SWITCH_SCRIPTS.map((name) => file(`${SWITCH_DIR}/${name}`, `gos/switch/${name}`, 0o755)),
-    { path: `${SWITCH_DIR}/config.sh`, content: switchConfig(checkoutOf(p)), mode: 0o644 },
+    // it holds the board password: only user reads it
+    { path: `${SWITCH_DIR}/config.sh`, content: switchConfig(checkoutOf(p), boardPasswordOf(p)), mode: 0o600 },
 ]
 
 const gosRustSwitch: BoardStep = {
