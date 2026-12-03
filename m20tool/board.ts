@@ -25,10 +25,26 @@ export type Params = {
     live?: Record<string, boolean>
     /** AOS has internet over wlan0 (GOS's uplink through it is safe) */
     aosWlanOnline?: boolean
+    /** the dimos checkout on GOS the blueprint root runs from (dimos_host.ts DIMOS_CHECKOUT by default) */
+    dimosCheckout?: string
+    /** each dimos Host's placement, over dimos_host.ts DEFAULT_PLACEMENT */
+    hostPlacement?: Partial<
+        Record<
+            "gos" | "aos" | "nos" | "nos-router",
+            Partial<{
+                cpus: string
+                fragmentCpus: string
+                nice: number
+                rxThreads: number
+            }>
+        >
+    >
+    /** GOS's own (user) ssh key, for AOS to trust (GOS rsyncs the dimos Hosts' files there) */
+    gosKey?: string
 }
 
 export type Action =
-    | { kind: "put"; path: string; content: string; mode: number; owner?: "user" }
+    | { kind: "put"; path: string; content: string | Uint8Array; mode: number; owner?: "user" }
     | { kind: "block"; path: string; body: string }
     | { kind: "exec"; argv: string[]; okCodes?: number[]; stdin?: string; shownStdin?: string; ifChanged?: RegExp }
     | { kind: "do"; text: string; run: () => Promise<void> | void }
@@ -36,11 +52,12 @@ export type Action =
 const decoder = new TextDecoder()
 
 /** Tests only: M20_TEST_ROOT holds a fake board's filesystem; the board's paths (/etc, /usr, /home, /root, /run, /opt,
- * /sys, /proc, setup's /tmp uploads) map into it, and absolute commands too (a fake deno, office-nat, ...). */
+ * /sys, /proc, /dev, setup's /tmp uploads) map into it, and absolute commands too (a fake deno, office-nat, ...). */
 const testRoot = Deno.env.get("M20_TEST_ROOT") ?? ""
 const BOARD_PREFIXES = [
     "/boot/",
     "/etc/",
+    "/var/opt/",
     "/usr/",
     "/home/",
     "/root/",
@@ -48,6 +65,7 @@ const BOARD_PREFIXES = [
     "/opt/",
     "/sys/",
     "/proc",
+    "/dev/",
     "/tmp/m20tool-upload",
 ]
 export function at(path: string): string {
@@ -137,7 +155,24 @@ export function put(path: string, content: string | Uint8Array, mode: number, ow
 
 const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i])
 
-export const sameFile = (path: string, content: string) => readText(path) === content
+export function sameFile(path: string, content: string | Uint8Array): boolean {
+    if (typeof content === "string") {
+        return readText(path) === content
+    }
+    try {
+        return sameBytes(Deno.readFileSync(at(path)), content)
+    } catch {
+        return false
+    }
+}
+
+/** Removes the files that are there (recorded as changed, so a daemon-reload after it runs). */
+export function removeFiles(paths: string[]) {
+    for (const path of paths.filter(exists)) {
+        Deno.removeSync(at(path))
+        changedPaths.push(path)
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------- managed blocks
 
@@ -267,9 +302,12 @@ export async function untgz(path: string, dir: string): Promise<string[]> {
 /** How an action reads in a plan (secrets masked). */
 export function describe(action: Action): string {
     if (action.kind === "put") {
-        return `write ${action.path} (${new TextEncoder().encode(action.content).length} bytes, mode ${
-            action.mode.toString(8)
-        }${action.owner ? ", owner user" : ""}; a different existing file is kept as .bak-m20tool-<time>)`
+        const size = typeof action.content === "string"
+            ? new TextEncoder().encode(action.content).length
+            : action.content.length
+        return `write ${action.path} (${size} bytes, mode ${action.mode.toString(8)}${
+            action.owner ? ", owner user" : ""
+        }; a different existing file is kept as .bak-m20tool-<time>)`
     }
     if (action.kind === "block") {
         return `put a ${

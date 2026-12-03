@@ -15,19 +15,25 @@ direct cable.
 
 ## Commands
 
-| Command                              | What                                                                                                                                                                                                     |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `m20tool help`                       | boards, addresses, passwords, ways in, AP mode vs Wi-Fi                                                                                                                                                  |
-| `m20tool setup [--dry-run]`          | set a dog up from a laptop (below); asks for the Wi-Fi to join first                                                                                                                                     |
-| `m20tool install-on-dog [--dry-run]` | install this m20tool and the docs on GOS and AOS                                                                                                                                                         |
-| `m20tool status`                     | motion state, gait, usage mode, charge, battery, errors (read-only)                                                                                                                                      |
-| `m20tool battery`                    | both battery packs and the charge state (read-only)                                                                                                                                                      |
-| `m20tool stand`                      | ready for dimos: Stand, RL Control, navigation mode, agile stairs gait                                                                                                                                   |
-| `m20tool direct`                     | ready for axis driving: Stand, RL Control, regular mode, Basic gait                                                                                                                                      |
-| `m20tool lie_down`                   | zero velocity, then Sit                                                                                                                                                                                  |
-| `m20tool dock`                       | start autonomous charging (standing ~2 m in front of the dock, facing both reflectors); returns once the robot took it, a background copy watches it (log `~/m20_dock.log`; `--foreground` watches here) |
-| `m20tool undock`                     | leave the dock, then stand                                                                                                                                                                               |
-| `m20tool stop`                       | zero velocity (regular mode only; in navigation mode use `lie_down`)                                                                                                                                     |
+| Command                                            | What                                                                                                                                                                                                     |
+| -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `m20tool help`                                     | boards, addresses, passwords, ways in, AP mode vs Wi-Fi                                                                                                                                                  |
+| `m20tool setup [--dry-run]`                        | set a dog up from a laptop (below); asks for the Wi-Fi to join first                                                                                                                                     |
+| `m20tool install-on-dog [--dry-run]`               | install this m20tool and the docs on GOS and AOS                                                                                                                                                         |
+| `m20tool setup-step [<id>] [--revert] [--dry-run]` | one setup step on its own (check first), or undo it; no id lists them (below)                                                                                                                            |
+| `m20tool status`                                   | motion state, gait, usage mode, charge, battery, errors (read-only)                                                                                                                                      |
+| `m20tool battery`                                  | both battery packs and the charge state (read-only)                                                                                                                                                      |
+| `m20tool stand`                                    | ready for dimos: Stand, RL Control, navigation mode, agile stairs gait                                                                                                                                   |
+| `m20tool direct`                                   | ready for axis driving: Stand, RL Control, regular mode, Basic gait                                                                                                                                      |
+| `m20tool lie_down`                                 | zero velocity, then Sit                                                                                                                                                                                  |
+| `m20tool dock`                                     | start autonomous charging (standing ~2 m in front of the dock, facing both reflectors); returns once the robot took it, a background copy watches it (log `~/m20_dock.log`; `--foreground` watches here) |
+| `m20tool undock`                                   | leave the dock, then stand                                                                                                                                                                               |
+| `m20tool stop`                                     | zero velocity (regular mode only; in navigation mode use `lie_down`)                                                                                                                                     |
+| `m20tool mode`                                     | vendor mode, rust mode or mixed: each vendor DrDDS unit on GOS, AOS and NOS, enabled/masked, running (read-only)                                                                                         |
+| `m20tool rust_mode [--dry-run]`                    | every vendor DrDDS service disabled, masked and stopped, at boot too: only dimos runs (below)                                                                                                            |
+| `m20tool vendor_mode [--dry-run]`                  | the vendor services back as they were (unmask, enable, start)                                                                                                                                            |
+| `m20tool rust_on [dimos run m20 args...]`          | GOS's switch: vendor units stopped (not across reboots), NOS's Host as the router, the Hosts restarted, `dimos run m20` with dimos's controller walking (below)                                          |
+| `m20tool vendor_on`                                | back from `rust_on`: the dimos run stopped, the vendor units started (rl_deploy walks)                                                                                                                   |
 
 The robot commands talk to the vendor's basic_server on AOS (UDP 10.21.31.103:30000, TCP 30001 for the usage mode),
 through `../backend/basic_server.ts`, the same protocol code M20 Ctrl uses. On GOS and AOS they need no arguments. On a
@@ -38,8 +44,28 @@ frame (address, port, JSON, header) and sends nothing. `status` and `battery` se
 A port of the Python `m20` CLI, keeping its sequences and gotchas: the robot resets its usage mode to regular (and the
 gait to Basic) on every sit->stand and on undock, so the mode is set after standing; the axis command's floats go out as
 `0.0` (basic_server drops `"X":0`); a gait sent during a mode reset is dropped, so it confirms Basic, then sends the
-gait again on a miss. On the boards it is `/usr/local/bin/m20tool`, which M20 Ctrl and the Controller's action buttons call; an install
-removes the old `~/.local/bin/m20` wrapper (any other `m20` there is left alone).
+gait again on a miss. On the boards it is `/usr/local/bin/m20tool`, which M20 Ctrl and the Controller's action buttons
+call; an install removes the old `~/.local/bin/m20` wrapper (any other `m20` there is left alone).
+
+## Vendor mode / rust mode
+
+`rust_mode` turns off, on all three boards, every vendor service that speaks DrDDS, plus our drdds-zenoh-bridge on NOS:
+`systemctl disable`, `mask` (so nothing, M20 Ctrl's restart buttons included, can start them) and `stop`, so it holds
+across reboots. Then the robot can't stand: rl_deploy (the walking controller) and basic_server are off, and it doesn't
+charge on the dock (rl_deploy enables charging, charge_manager docks). The list is `VENDOR_UNITS` in `modes.ts`: NOS
+charge_manager, reflective_column, handler; AOS basic_server, rl_deploy; NOS drdds-zenoh-bridge, localization, rsdriver,
+yesense, cpunode; AOS height_map_nav, lio_perception, rsdriver, yesense, gps_node, ctrlmcu, cpunode; GOS cpunode,
+encryption_node, stopped in that order (whatever moves the robot first; rl_deploy before the bridge). `vendor_mode`
+starts them in the reverse order, so localization and the bridge are up before rl_deploy starts.
+
+It refuses unless basic_server reports the robot sitting, idle or damped (not entering or leaving the dock), or on the
+dock; with basic_server silent, only while rl_deploy isn't running. `--force` skips that. Each unit's state before the
+first switch (enabled / disabled) is saved on its board in `~/.local/state/m20tool/vendor_units` (the previous copy as
+`.bak`), and `vendor_mode` puts back exactly that. Every step is idempotent: a rerun finishes a half-done switch. Never
+touched: PTP (ptp4l / phc2sys), the vendor's start.service (it also rewrites the PTP units), rte_checker,
+network-safety, m20-camera, dimos hosts, Desktop, Tailscale. It runs on the boards; on a laptop it runs on GOS over ssh.
+The bridge is also the zenoh router at tcp/10.21.31.106:7447 that AOS's m20-camera and GOS's `ZENOH_CONNECT`
+(`/etc/profile.d/zenoh_connect.sh`) connect to: in rust mode something else has to listen there.
 
 ## setup
 
@@ -49,10 +75,11 @@ every step with the commands it would run.
 1. Asks for the Wi-Fi network (SSID, password) the dog should join. Empty: leave its Wi-Fi alone.
 2. **Phase 1**, over any way in (the dog's hotspot `CA9B_NO.<n>_5G` / `12345678` with a route to 10.21.31.0/24 via
    10.21.41.1, Tailscale, the rear Ethernet port): this computer's ssh key (made if missing) onto GOS, AOS and NOS (it
-   does the `ssh-copy-id` itself, with the board password), docs on GOS and AOS for people and agents (below), then the
-   USB-Ethernet fallback on GOS (r8152 blacklisted, the RTL8153 adapter runs as cdc_ether at a fixed 192.168.3.2 plus
-   DHCP, NAT for the other boards). Then it stops and asks for the direct cable: a USB-C to Ethernet adapter in GOS's
-   USB-C port, on the side of the dog WITHOUT the battery slots, cabled to this computer.
+   does the `ssh-copy-id` itself, with the board password), docs on GOS and AOS for people and agents (below), the
+   robot's own services ([below](#the-robots-own-services)), then the USB-Ethernet fallback on GOS (r8152 blacklisted,
+   the RTL8153 adapter runs as cdc_ether at a fixed 192.168.3.2 plus DHCP, NAT for the other boards). Then it stops and
+   asks for the direct cable: a USB-C to Ethernet adapter in GOS's USB-C port, on the side of the dog WITHOUT the
+   battery slots, cabled to this computer.
 3. **Phase 2**, rerun over the cable (this computer gets 192.168.3.1 on it until it reboots):
    - internet for the dog: this computer's, NATed (macOS pf anchor `com.apple/m20`; Linux iptables, else nft; until
      reboot); skipped when GOS already has internet. AOS gets a route via GOS for the rest of setup (removed at the
@@ -70,8 +97,6 @@ every step with the commands it would run.
    - GOS on all 8 cores: `isolcpus=4,5,6,7` blanked (same-length spaces, a backup kept) in the boot device tree that
      `extlinux.conf`'s `fdt` names, from the next reboot (setup never reboots), and no `CPUAffinity` in Desktop's
      drop-ins (one pinned all of dimos to the isolated cores, where it piled onto core 4).
-   - AOS's camera relay on big cores 6-7 (`m20-camera.service.d/big-cores.conf`): AOS keeps its `isolcpus` (the
-     vendor pins its lidar, IMU and SLAM there), and on the small cores the front camera couldn't hold 30 fps.
    - joins the Wi-Fi from step 1: saved with autoconnect off (network-safety alone decides), network-safety restarted
      into Wi-Fi mode, then it waits for wlan0 to be on it and pings over wlan0.
    - GOS's USB Wi-Fi on an RTL8851BU dongle (0bda:b851), onto the same network: the user-space driver from
@@ -83,6 +108,7 @@ every step with the commands it would run.
      away, and Tailscale's WireGuard UDP is dropped on it so Tailscale never prefers it. A new build:
      `deno run -A scripts/push_prebuilt.ts` in rtl8851bu_mac prints the three pins for `usb_wifi.ts`.
    - GOS's uplink through AOS's Wi-Fi (`aos-uplink`), once AOS has internet.
+   - the dimos Hosts on GOS, AOS and NOS ([below](#the-dimos-hosts)), once GOS has internet.
    - m20tool itself on GOS and AOS (`/usr/local/bin/m20tool`, `~/.local/bin/m20`).
 4. Prints the dog's addresses and logins as an `~/.ssh/config` block.
 
@@ -98,6 +124,82 @@ already there) stays.
 
 The files it puts on the boards are in `board_files/` (copied from the dog set up by hand in Nov 2026). Changed files
 are backed up as `<file>.bak-m20tool-<time>` first.
+
+## The robot's own services
+
+Setup's phase 1 also does what dimos's `deploy/setup.sh` and `onboard/vendor_fixes` did by hand (both left dimos in Nov
+2026). Each is a step `m20tool setup-step <id>` runs on its own and `m20tool setup-step <id> --revert` undoes (also
+idempotent; `--dry-run` shows the commands). None restarts a vendor unit: what changes a unit's start takes effect at
+its next start (a reboot, `vendor_mode`), since these units feed rl_deploy and restarting it drops a standing robot.
+
+| Step                                                 | What                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Revert                                                                                                                                         |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gos/chrony`, `aos/chrony`, `nos/chrony`             | dimos's old chrony clock sync out of `/etc/chrony/chrony.conf`: the `# dimos-m20-clock[-master] BEGIN/END` blocks removed, the `#dimos-disabled` pools back (the clock is PTP: ptp4l + phc2sys). chrony restarts only if it runs and its non-comment lines changed. NOS has no m20tool: plain sh + sed there (`chrony.ts`)                                                                                                                              | `chrony.conf.orig-before-m20tool` put back                                                                                                     |
+| `gos/rsdriver`                                       | GOS's vendor lidar driver masked and stopped (NOS's drives the lidar), and an older dimos setup's `dimos-m20-fastdds-permissions` / shm-permission files removed                                                                                                                                                                                                                                                                                        | unmask, then enable / start as it was (saved in `~/.local/state/m20tool/before-setup-rsdriver.service`); nothing if it was masked before setup |
+| `aos/old-camera`                                     | the old standalone camera relay `m20-camera.service` disabled and stopped (it holds /dev/video0 and /dev/video2; `dimos run m20` runs the cameras under its Hosts); its files stay                                                                                                                                                                                                                                                                      | enable / start as it was (`aos/camera-cores` pins it to cores 6-7 again)                                                                       |
+| `aos/rockchip-media`                                 | `/etc/udev/rules.d/99-dimos-rockchip-media.rules`: `/dev/mpp_service`, `/dev/rga` and `/dev/dma_heap/*` video-group 0660 (root-only 0600 by default, and dimos's RockchipH264Cameras runs as `user`), `user` added to `video`, then `udevadm control --reload` and `udevadm trigger --action=change` on those devices                                                                                                                                   | the rule removed and the devices retriggered; `user` stays in `video`                                                                          |
+| `gos/dimos-host-realtime`, `aos/dimos-host-realtime` | `<unit>.service.d/realtime.conf` for each of `dimos-host` / `dimos-host-router` the board has (`AmbientCapabilities=CAP_NET_RAW CAP_SYS_NICE`, `LimitRTPRIO=99`, `SupplementaryGroups=dialout video`), for boards installed with `install_dimos_host.sh`'s template before dimos 950c71b8b8: the M20 controller refuses to run unless its loops are SCHED_FIFO; on AOS `user` added to `dialout`. Daemon-reload only: the next Host restart picks it up | the drop-ins removed; `user` stays in `dialout`                                                                                                |
+| `aos/vendor-cpuset`                                  | lio_perception, rsdriver, yesense and height_map_nav in a cgroup cpuset of cores 6-7 (`/opt/robot/vendor_fixes/in_cpuset.sh` in `<unit>.service.d/cpuset-6-7.conf`): their scripts pin them to 4-7, where they made rl_deploy's 1 kHz cycle on 4-5 run late                                                                                                                                                                                             | the drop-ins and the script removed                                                                                                            |
+| `aos/ctrlmcu-hide-tailscale`                         | ctrlmcu with `LD_PRELOAD=/opt/robot/vendor_fixes/hide_tailscale.so` (`ctrlmcu.service.d/hide-tailscale.conf`): its IP guard exits on any .104/.106 address, which tailscale0 can be. The .so is committed, built on a laptop (`board_files/aos/vendor_fixes/build_hide_tailscale.sh`, zig)                                                                                                                                                              | the drop-in and the .so removed                                                                                                                |
+| `aos/walking-policies`                               | the vendor walking policies: the 15 ONNX models linked into `/opt/robot/share/rl_deploy/bin/rl_deploy` (each `__policy_<name>_` symbol, as dimos's `extract_policies.py`; vendor IP, never committed) written to `/var/opt/robot/data/m20_shadow/policies`, which `rust_on` passes as `--m20controller.policy-dir` (`policies.ts`). Byte-identical to the office dog's copies. The revert removes those files only                                      |                                                                                                                                                |
+| `aos/ctrlmcu-frames`                                 | **opt-in, not in setup** (a debug aid): ctrlmcu in its `open-print` mode, every MCU frame in `/var/opt/robot/data/ctrlmcu_frames/ctrlmcu.log`, logrotate (20 MB x 5) checked hourly                                                                                                                                                                                                                                                                     | the drop-in, logrotate rule and cron job removed; the log stays                                                                                |
+
+## The dimos Hosts
+
+What dimos's `onboard/install_dimos_host.sh` did (same paths, unit names and ports), as setup steps at the end of phase
+2 (GOS needs internet for `git lfs` and `uv sync`); `m20tool setup-step <id>` runs one. A step whose base isn't there
+(no dimos checkout on GOS, nothing staged yet) is skipped, not failed.
+
+| Step                               | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Revert                          |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `gos/dimos-host-stage`             | in the checkout (`--dimos-checkout`, default `/var/opt/robot/data/dimos`, the one the blueprint root runs from): `git lfs pull` of the M20 assets (the USD meshes; the boards have no git-lfs). Then the boards' copy at `/var/opt/robot/data/dimos_host`: the checkout's commit plus its uncommitted diff (a Host only takes fragments built from its own revision), its base venv (`uv sync --frozen --no-dev --no-default-groups`), the real meshes copied over the pointers and marked skip-worktree so git on the boards sees the same revision. Both venvs get `uv.lock`'s eclipse-zenoh back if they have another one (an older setup's patched wheel) | none                            |
+| `gos/dimos-host-sync`              | first GOS's own ssh key (made if missing) onto AOS and NOS, then the staged copy, `~/.local/bin/uv` and uv's Pythons rsynced to AOS and NOS (`--delete`, `logs/` and `.env` kept)                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | none                            |
+| `gos/dimos-host`, `aos/dimos-host` | `dimos-host.service` (GOS's runs from the checkout, AOS's from the staged copy), enabled; restarted only when its unit changed, it isn't running, or it started before the staged revision                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | disabled, stopped, unit removed |
+| `gos/rust-switch`                  | `m20tool rust_on` / `vendor_on`'s scripts on GOS (below), and `~/.config/m20tool/switch.conf` when missing                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |                                 |
+| `nos/dimos-host`                   | NOS (plain sh, no m20tool): `dimos-host.service` on :7448 beside the drdds bridge (vendor mode) and `dimos-host-router.service`, the robot's :7447 router (rust mode); the two conflict, and the one that fits whether the bridge runs now is enabled, the other disabled                                                                                                                                                                                                                                                                                                                                                                                     | both disabled, stopped, removed |
+
+Every Host unit has `LimitMEMLOCK=infinity` (zenoh's shared memory mlocks its segments and silently drops samples past
+the cap, eclipse-zenoh/zenoh#2788), `CAP_NET_RAW CAP_SYS_NICE`, `LimitRTPRIO=99` and the dialout + video groups (so
+`*/dimos-host-realtime` adds nothing on boards installed this way). Where each Host runs is configuration, in one place
+(`placementLines` in `dimos_host.ts`): `HOST__CPUS` (the Host and its zenoh router), `HOST__FRAGMENT_CPUS` (its
+fragments until their modules pin themselves; empty = every core), `Nice=`, and on NOS's router
+`ZENOH_RUNTIME=(rx:(worker_threads:N))`. No `CPUAffinity=`: the Host pins itself, so this **needs a dimos with
+`HOST__CPUS` (branch `jeff/feat/host_cpus`)**; an older dimos ignores those two settings and runs unpinned.
+
+| Host         | `HOST__CPUS`                            | `HOST__FRAGMENT_CPUS` | Nice | rx threads |
+| ------------ | --------------------------------------- | --------------------- | ---- | ---------- |
+| `gos`        | 0-7 (0-3,6-7 with dimSLAM on GOS)       | (every core)          | 10   | zenoh's    |
+| `aos`        | 1-3                                     | (every core)          | 10   | zenoh's    |
+| `nos`        | 0-3                                     | (every core)          | 10   | zenoh's    |
+| `nos-router` | 6 (dimSLAM has 4-5, the Airy drivers 7) | (every core)          | 0    | 4          |
+
+`--host-cpus <host>=<cores>`, `--host-fragment-cpus <host>=<cores>`, `--host-nice <host>=<n>` (each repeatable) and
+`--router-rx-threads <n>` change them, on `setup` and `setup-step`.
+
+No patched zenoh: dimos turns zenoh's shared memory off (`zenoh_shm=False` in the m20 blueprint, dimos 5adaf86465), so
+both venvs run `uv.lock`'s eclipse-zenoh from the package index. A venv with any other one (an older setup's patched
+wheel) gets the locked one back (`uv pip install --reinstall --no-deps eclipse-zenoh==<locked>`).
+
+Routing: every Host is its own zenoh router. AOS's only robot-LAN link is a ~5 MB/s USB adapter, so AOS dials NOS's
+lidar-network port (10.21.33.106:7448) and listens only there; NOS dials GOS:7447. NOS:7447 is the router everything
+else dials: the drdds-zenoh-bridge in vendor mode (NOS's Host is `dimos-host` on :7448), NOS's `dimos-host-router` in
+rust mode. A `dimos run` on GOS dials GOS's own Host (tcp/127.0.0.1:7447).
+
+`gos/rust-switch` puts `m20tool rust_on` / `vendor_on`'s scripts (`board_files/gos/switch`, plus a generated
+`config.sh`: checkout, units, run args) in `~/.local/share/m20tool/switch` on GOS. `rust_on` refuses unless the dog is
+down, no dimos run is up, the checkout is what was staged for the boards, and AOS has the policies; then it stops
+rust_mode's units except ctrlmcu (stop, not disable: a reboot brings the vendor stack back), swaps NOS's Host to the
+router, restarts the Hosts, waits for all three on the checkout's commit, and starts
+`dimos run m20 --choice
+M20Joints=controller --choice M20Walker=controller --choice M20BodyImu=serial --m20controller.policy-dir=...
+--zenoh-connect tcp/127.0.0.1:7447 <your args>`.
+`~/.config/m20tool/switch.conf` (written once, then yours) can set `MAP_FILE=` (passed as `--premapmodule.map-file` only
+when the file exists) and add `RUN_ARGS`. Logs: `~/.local/state/m20tool/switch.log`, `rust_run.out`. From a laptop both
+run on GOS over ssh.
+
+`m20tool rust_mode` / `vendor_mode` (above) switch the vendor DrDDS services themselves; its unit list is the one
+dimos's rust-mode test (`onboard/rust_mode_test/rust_mode_test.sh`) stopped, plus ctrlmcu (the test left it alone only
+because it crash-looped without `aos/ctrlmcu-hide-tailscale`).
 
 ## System commands it runs
 
@@ -119,9 +221,20 @@ Over ssh, before m20tool runs on a board: `/usr/local/bin/m20tool --version`, an
 upload of a temporary copy (`umask 077; cat > /tmp/m20tool-run-<id>; chmod 700 /tmp/m20tool-run-<id>`), which runs every
 step and deletes itself at the end (`board-step cleanup`). NOS gets only the key, in plain shell (`mkdir`, `grep`).
 
+On NOS, for `nos/chrony` (no m20tool there): `sudo -S sh -c` with `grep`, `cp -p`, `sed`, `cat`, `rm`,
+`systemctl
+is-active` / `restart chrony`.
+
 On GOS and AOS, inside m20tool (`board-step`): `sudo` (root steps re-run themselves under `sudo -S`), `systemctl`,
-`udevadm`, `rmmod`, `ip`, `resolvectl`, `iptables -C` (check only), `nmcli`, `iw list`, `ping -I wlan0`, `ssh-keygen`
-(AOS's root key, once), `tailscale`, the dog's own `/usr/local/bin/office-nat`, and `/usr/local/bin/m20tool --version`.
+`udevadm`, `usermod -aG video user` / `-aG dialout user`, `rmmod`, `ip`, `resolvectl`, `iptables -C` (check only),
+`nmcli`, `iw list`, `ping -I wlan0`, `ssh-keygen` (AOS's root key, once; GOS's user key, once), `tailscale`, the dog's
+own `/usr/local/bin/office-nat`, and `/usr/local/bin/m20tool --version`. For the dimos Hosts, on GOS as user: `git`
+(`rev-parse`, `diff`, `init`, `config`, `fetch`, `checkout`, `apply`, `ls-files`, `update-index`, `lfs pull`),
+`~/.local/bin/uv` (`sync`, `pip install`), `env`, `nice`, `sudo -n install -d` (only if it can't make the staging
+folder), `ssh` and `rsync` to AOS / NOS (`sudo -S install -d` there, the board password on stdin).
+
+On NOS, for `nos/dimos-host`: `sh` with `systemctl`, `cmp`, `cp`, `chmod`, `mktemp`, `cat`, `chown`, `rm` (as root
+through `sudo -S` for the apply / revert), and `grep` / `echo` for GOS's key in `~/.ssh/authorized_keys`.
 
 The services setup installs run their own commands (unchanged from the hand-built dog): `usb-ethernet-up` (`ip`,
 `dhclient`, `iptables`, `sysctl`, `resolvectl`), `real-time-offset` (`phc_ctl`, `curl`, `ssh`,
@@ -131,6 +244,10 @@ phc2sys`), network-safety (`nmcli`, `iw`, `tailscale`, the vendor's `ap_start.sh
 ## Develop
 
 - `deno task m20tool <args>` runs it from source; `deno task test` includes `m20tool/robot_test.ts` (every robot command
-  against a stand-in basic_server, no robot).
+  against a stand-in basic_server, no robot), `m20tool/modes_test.ts` (rust_mode / vendor_mode against three fake
+  boards' systemd: order, persistence, idempotence, the robot check) and `m20tool/vendor_setup_test.ts` (the robot's own
+  steps and their reverts against fake boards; chrony against the live dog's three chrony.conf files, the Deno edit and
+  NOS's sh giving the same file) and `m20tool/dimos_host_test.ts` (the Host units, NOS's vendor vs rust mode unit, and
+  stage + sync + units against fake GOS / AOS / NOS: real git, fake git-lfs / uv / rsync / ssh, three runs idempotent).
 - `deno task m20tool-build` compiles all four targets into `m20tool/dist/`; `deno run -A m20tool/build.ts --release`
   also uploads them to the GitHub release `m20tool-v<VERSION>` (version: `dog.ts`, `install.sh`).

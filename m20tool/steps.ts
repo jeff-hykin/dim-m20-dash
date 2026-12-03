@@ -5,6 +5,7 @@ import {
     active,
     at,
     blockCurrent,
+    changedPaths,
     describe,
     enabled,
     exec,
@@ -16,11 +17,26 @@ import {
     processes,
     put,
     readText,
+    removeFiles,
     sameFile,
     untgz,
 } from "./board.ts"
-import { BOARD_BIN, GOS_IP, OLD_CLI, VERSION } from "./dog.ts"
+import { CHRONY_CONF, CHRONY_ORIGINAL, effectiveLines, withoutDimosClock } from "./chrony.ts"
+import { AOS_IP, BOARD_BIN, BOARD_PASSWORD, GOS_IP, NOS_IP, OLD_CLI, VERSION } from "./dog.ts"
+import {
+    DIMOS_CHECKOUT,
+    HOST_DEST,
+    hostUnits,
+    M20_ASSETS,
+    STAGED_REVISION,
+    STARTED_REVISION,
+    UNIT_DIR,
+    UV,
+    UV_PYTHON,
+} from "./dimos_host.ts"
 import { MASK } from "./scripts.ts"
+import { extractPolicies, POLICY_DIR, RL_DEPLOY } from "./policies.ts"
+import { SWITCH_CONF, SWITCH_DIR, SWITCH_SCRIPTS, switchConfig } from "./switch.ts"
 
 export type BoardName = "GOS" | "AOS"
 
@@ -38,6 +54,8 @@ export type BoardStep = {
     root: boolean
     check: (p: Params) => Promise<CheckResult>
     actions: (p: Params) => Action[]
+    /** undoing it (`m20tool setup-step <id> --revert`): what is left to undo, and the actions (no-ops once undone) */
+    revert?: { check: (p: Params) => Promise<string[]>; actions: (p: Params) => Action[] }
 }
 
 export const fileText = (path: string) => Deno.readTextFileSync(new URL(`./board_files/${path}`, import.meta.url))
@@ -45,12 +63,17 @@ export const fileText = (path: string) => Deno.readTextFileSync(new URL(`./board
 /** ~/.local/bin/m20 is the shim earlier installs put there (a script running m20tool), not someone's own CLI */
 const oldWrapper = () => readText(OLD_CLI)?.includes(`exec ${BOARD_BIN}`) ?? false
 
-type FileSpec = { path: string; content: string; mode: number; owner?: "user" }
+type FileSpec = { path: string; content: string | Uint8Array; mode: number; owner?: "user" }
 const file = (path: string, source: string, mode: number, owner?: "user"): FileSpec => ({
     path,
     content: fileText(source),
     mode,
     owner,
+})
+const binaryFile = (path: string, source: string, mode: number): FileSpec => ({
+    path,
+    content: Deno.readFileSync(new URL(`./board_files/${source}`, import.meta.url)),
+    mode,
 })
 const putAll = (files: FileSpec[]): Action[] => files.map((f) => ({ kind: "put", ...f }))
 const sys = (...argv: string[]): Action => ({ kind: "exec", argv })
@@ -1138,6 +1161,994 @@ const aosCameraCores: BoardStep = {
     ],
 }
 
+// ---------------------------------------------------------------------------------------------------- vendor fixes
+
+/** removes the files that are there (a daemon-reload after it sees them as changed) */
+const unput = (...paths: string[]): Action => ({
+    kind: "do",
+    text: `remove ${paths.join(", ")} (those that are there)`,
+    run: () => removeFiles(paths),
+})
+
+/**
+ * Files that change vendor units from their next start (a reboot, or a vendor_mode): never restarted here, since
+ * these units feed rl_deploy and an rl_deploy restart drops a standing robot. The revert removes them.
+ */
+function vendorFiles(id: string, board: BoardName, title: string, files: () => FileSpec[]): BoardStep {
+    return {
+        id,
+        board,
+        title,
+        root: true,
+        check: () => Promise.resolve({ todos: filesDiffer(files()) }),
+        actions: () => [...putAll(files()), daemonReload()],
+        revert: {
+            check: () => Promise.resolve(files().filter((f) => exists(f.path)).map((f) => `${f.path} is there`)),
+            actions: () => [unput(...files().map((f) => f.path)), daemonReload()],
+        },
+    }
+}
+
+const VENDOR_FIXES = "/opt/robot/vendor_fixes"
+const CPUSET_UNITS = ["lio_perception", "rsdriver", "yesense", "height_map_nav"]
+const CPUSET_FILES = () => [
+    file(`${VENDOR_FIXES}/in_cpuset.sh`, "aos/vendor_fixes/in_cpuset.sh", 0o755),
+    ...CPUSET_UNITS.map((unit) =>
+        file(
+            `/etc/systemd/system/${unit}.service.d/cpuset-6-7.conf`,
+            `aos/vendor_fixes/cpuset-${unit}.conf`,
+            0o644,
+        )
+    ),
+]
+// their launch scripts pin them to 4-7 (taskset), where they made rl_deploy's 1 kHz cycle on 4-5 run late; inside a
+// cgroup cpuset of 6-7 that taskset can only narrow them
+const aosVendorCpuset = vendorFiles(
+    "aos/vendor-cpuset",
+    "AOS",
+    `AOS: the vendor's lio_perception, rsdriver, yesense and height_map_nav on cores 6-7 only (a cgroup cpuset, ${VENDOR_FIXES}/in_cpuset.sh, in their drop-ins), off rl_deploy's real-time cores 4-5; from their next start`,
+    CPUSET_FILES,
+)
+
+const HIDE_TAILSCALE_FILES = () => [
+    binaryFile(`${VENDOR_FIXES}/hide_tailscale.so`, "aos/vendor_fixes/hide_tailscale.so", 0o755),
+    file(
+        "/etc/systemd/system/ctrlmcu.service.d/hide-tailscale.conf",
+        "aos/vendor_fixes/ctrlmcu-hide-tailscale.conf",
+        0o644,
+    ),
+]
+// ctrlmcu_node exits at start if any non-lo IPv4 address ends in .104 / .106, and AOS's tailscale0 can (100.x.y.106)
+const aosCtrlmcuHideTailscale = vendorFiles(
+    "aos/ctrlmcu-hide-tailscale",
+    "AOS",
+    `AOS: ctrlmcu (fans, LEDs, ext power) starts with Tailscale up (an LD_PRELOAD, ${VENDOR_FIXES}/hide_tailscale.so, hides tailscale0 from its .104/.106 IP guard); from its next start`,
+    HIDE_TAILSCALE_FILES,
+)
+
+const CTRLMCU_FRAMES_FILES = () => [
+    file("/etc/systemd/system/ctrlmcu.service.d/open-print.conf", "aos/vendor_fixes/ctrlmcu-open-print.conf", 0o644),
+    file("/etc/logrotate.d/ctrlmcu-frames", "aos/vendor_fixes/logrotate-ctrlmcu-frames", 0o644),
+    file("/etc/cron.hourly/ctrlmcu-frames", "aos/vendor_fixes/cron-hourly-ctrlmcu-frames", 0o755),
+]
+/** a debug aid, opt-in (not in setup): `m20tool setup-step aos/ctrlmcu-frames [--revert]` */
+const aosCtrlmcuFrames = vendorFiles(
+    "aos/ctrlmcu-frames",
+    "AOS",
+    "AOS (debug): ctrlmcu in its open-print mode, every MCU frame and reply in /var/opt/robot/data/ctrlmcu_frames/ctrlmcu.log (logrotate, 20 MB x 5, checked hourly); from its next start, the revert keeps the log",
+    CTRLMCU_FRAMES_FILES,
+)
+
+/** what a unit was before setup turned it off, one file each, for the revert */
+const beforeFile = (unit: string) => `/home/user/.local/state/m20tool/before-setup-${unit}`
+const unitEnabled = async (unit: string) => (await exec(["systemctl", "is-enabled", unit])).stdout
+
+/**
+ * A unit off for good: masked (`mask`) or disabled, and stopped. What it was before ("enabled active", ...) is saved
+ * on the board the first time, and the revert puts back exactly that; one that was off before setup has none to undo.
+ */
+function unitOff(
+    id: string,
+    board: BoardName,
+    unit: string,
+    title: string,
+    how: "mask" | "disable",
+    extra: { todos?: () => string[]; actions?: () => Action[] } = {},
+): BoardStep {
+    // not installed ("") counts as off: nothing to turn off
+    const isOff = (enabled: string) => how === "mask" ? ["masked", ""].includes(enabled) : enabled !== "enabled"
+    const needed = async () => !isOff(await unitEnabled(unit)) || (await active(unit))
+    return {
+        id,
+        board,
+        title,
+        root: true,
+        check: async () => {
+            const enabledNow = await unitEnabled(unit)
+            return {
+                todos: [
+                    ...(isOff(enabledNow) ? [] : [`${unit} is ${enabledNow}`]),
+                    ...((await active(unit)) ? [`${unit} is running`] : []),
+                    ...(extra.todos?.() ?? []),
+                ],
+                data: { live: await liveAnswers({ unitOff: needed }) },
+            }
+        },
+        actions: (p) => [
+            {
+                kind: "do",
+                text: `save what ${unit} is now (systemctl is-enabled / is-active) in ${
+                    beforeFile(unit)
+                }, for the revert (once, and only if it isn't off already)`,
+                run: async () => {
+                    if (!exists(beforeFile(unit)) && (await needed())) {
+                        const state = `${await unitEnabled(unit)} ${(await active(unit)) ? "active" : "inactive"}\n`
+                        put(beforeFile(unit), state, 0o644, "user")
+                    }
+                },
+            },
+            ...(extra.actions?.() ?? []),
+            onlyIf(p, "unitOff", needed, `${unit} is already ${how === "mask" ? "masked" : "disabled"} and stopped`, [
+                sys("systemctl", how, "--now", unit),
+            ]),
+        ],
+        revert: {
+            check: () => {
+                const saved = readText(beforeFile(unit))?.trim()
+                return Promise.resolve(saved ? [`${unit} was "${saved}" before setup turned it off`] : [])
+            },
+            actions: () => [{
+                kind: "do",
+                text: `${how === "mask" ? `systemctl unmask ${unit}, then ` : ""}systemctl enable / start ${unit} as ${
+                    beforeFile(unit)
+                } says it was, then remove that file`,
+                run: async () => {
+                    const [enabledBefore, activeBefore] = (readText(beforeFile(unit)) ?? "").trim().split(" ")
+                    if (!enabledBefore) {
+                        return
+                    }
+                    await perform([
+                        ...(how === "mask" ? [sys("systemctl", "unmask", unit)] : []),
+                        ...(enabledBefore === "enabled" ? [sys("systemctl", "enable", unit)] : []),
+                        ...(activeBefore === "active" ? [sys("systemctl", "start", unit)] : []),
+                    ], (line) => console.error(line))
+                    Deno.removeSync(at(beforeFile(unit)))
+                },
+            }],
+        },
+    }
+}
+
+// dimos's deploy/setup.sh masked it: NOS's rsdriver drives the lidar; this one on GOS only competed for it
+const RSDRIVER_LEFTOVERS = [
+    "/etc/systemd/system/rsdriver.service.d/10-dimos-shm-permissions.conf",
+    "/usr/local/libexec/dimos-m20-rsdriver-shm-permissions",
+    "/etc/systemd/system/dimos-m20-fastdds-permissions.path",
+    "/etc/systemd/system/dimos-m20-fastdds-permissions.service",
+]
+const gosRsdriver = unitOff(
+    "gos/rsdriver",
+    "GOS",
+    "rsdriver.service",
+    "GOS: the vendor's lidar driver on GOS (rsdriver.service) masked and stopped (NOS's drives the lidar), and an older dimos setup's shm-permission units removed",
+    "mask",
+    {
+        todos: () => stillThere(...RSDRIVER_LEFTOVERS),
+        actions: () => [
+            {
+                kind: "do",
+                text: "systemctl disable --now dimos-m20-fastdds-permissions.path / .service (those that are there)",
+                run: async () => {
+                    for (const unit of RSDRIVER_LEFTOVERS.filter((path) => /\.(path|service)$/.test(path))) {
+                        if (exists(unit)) {
+                            await exec(["systemctl", "disable", "--now", unit.split("/").pop()!])
+                        }
+                    }
+                },
+            },
+            unput(...RSDRIVER_LEFTOVERS),
+            daemonReload(),
+        ],
+    },
+)
+
+// the cameras run under the dimos Hosts with `dimos run m20` now; this unit holds /dev/video0 and /dev/video2
+const aosOldCamera = unitOff(
+    "aos/old-camera",
+    "AOS",
+    "m20-camera.service",
+    "AOS: the old standalone camera relay (m20-camera.service) disabled and stopped: it holds the cameras, which `dimos run m20` runs under its Hosts now (its files stay, for the revert)",
+    "disable",
+)
+
+const MEDIA_RULES = () => [
+    file("/etc/udev/rules.d/99-dimos-rockchip-media.rules", "aos/99-dimos-rockchip-media.rules", 0o644),
+]
+/** a group's gid and members, from /etc/group */
+function group(name: string): { gid: number; members: string[] } | null {
+    const line = (readText("/etc/group") ?? "").split("\n").find((l) => l.startsWith(`${name}:`))
+    const [, , gid, members] = line?.split(":") ?? []
+    return line ? { gid: Number(gid), members: (members ?? "").split(",").filter(Boolean) } : null
+}
+/** the encoder, RGA and DMA heap devices there are */
+function mediaDevices(): string[] {
+    let heaps: string[] = []
+    try {
+        heaps = [...Deno.readDirSync(at("/dev/dma_heap"))].map((entry) => `/dev/dma_heap/${entry.name}`).sort()
+    } catch {
+        // no DMA heaps
+    }
+    return ["/dev/mpp_service", "/dev/rga", ...heaps].filter(exists)
+}
+/** the devices not yet video-group 0660 */
+function closedMediaDevices(): string[] {
+    const gid = group("video")?.gid
+    return mediaDevices().filter((path) => {
+        const info = Deno.statSync(at(path))
+        return info.gid !== gid || (info.mode! & 0o777) !== 0o660
+    })
+}
+const MEDIA_LIVE = {
+    joinVideo: () => Promise.resolve(!group("video")?.members.includes("user")),
+    retrigger: () => Promise.resolve(closedMediaDevices().length > 0),
+}
+/** udev re-applies its rules to the media devices (no shell, so the dma_heap glob is listed here) */
+const retriggerMedia = (onlyIfRuleChanged = false): Action => ({
+    kind: "do",
+    text:
+        `udevadm trigger --action=change /dev/mpp_service /dev/rga /dev/dma_heap/* (those that are there); udevadm settle${
+            onlyIfRuleChanged ? " (only if the rule was removed)" : ""
+        }`,
+    run: async () => {
+        const devices = mediaDevices()
+        if (devices.length && (!onlyIfRuleChanged || changedPaths.some((path) => path.startsWith("/etc/udev/")))) {
+            const trigger = sys("udevadm", "trigger", "--action=change", ...devices)
+            await perform([trigger, sys("udevadm", "settle")], (line) => console.error(line))
+        }
+    },
+})
+// dimos's RockchipH264Cameras runs as user, and these devices are root-only 0600 by default
+const aosRockchipMedia: BoardStep = {
+    id: "aos/rockchip-media",
+    board: "AOS",
+    title:
+        "AOS: the hardware encoder, RGA and DMA heaps (/dev/mpp_service, /dev/rga, /dev/dma_heap/*) open to the video group, and user in it, for dimos's camera module",
+    root: true,
+    check: async () => ({
+        todos: [
+            ...filesDiffer(MEDIA_RULES()),
+            ...(group("video")?.members.includes("user") ? [] : ["user not in the video group"]),
+            ...closedMediaDevices().map((path) => `${path} not video-group 0660`),
+        ],
+        data: { live: await liveAnswers(MEDIA_LIVE) },
+    }),
+    actions: (p) => [
+        ...putAll(MEDIA_RULES()),
+        { kind: "exec", argv: ["udevadm", "control", "--reload"], ifChanged: /^\/etc\/udev\// },
+        onlyIf(p, "joinVideo", MEDIA_LIVE.joinVideo, "user is already in it", [
+            sys("usermod", "-aG", "video", "user"),
+        ]),
+        onlyIf(p, "retrigger", MEDIA_LIVE.retrigger, "they're already video-group 0660", [retriggerMedia()]),
+    ],
+    revert: {
+        check: () => Promise.resolve(MEDIA_RULES().filter((f) => exists(f.path)).map((f) => `${f.path} is there`)),
+        // user stays in the video group (the vendor's own groups are unknown here)
+        actions: () => [
+            unput(...MEDIA_RULES().map((f) => f.path)),
+            { kind: "exec", argv: ["udevadm", "control", "--reload"], ifChanged: /^\/etc\/udev\// },
+            retriggerMedia(true),
+        ],
+    },
+}
+
+const HOST_UNITS = ["dimos-host", "dimos-host-router"]
+/** drop-ins for Host units from the old install_dimos_host.sh template (the dimos-host steps' units have the lines) */
+const HOST_REALTIME_FILES = () =>
+    HOST_UNITS.filter((unit) =>
+        !/^LimitRTPRIO=/m.test(readText(`/etc/systemd/system/${unit}.service`) ?? "LimitRTPRIO=")
+    )
+        .map((unit) =>
+            file(`/etc/systemd/system/${unit}.service.d/realtime.conf`, "both/dimos-host-realtime.conf", 0o644)
+        )
+const inDialout = () => Promise.resolve(!group("dialout")?.members.includes("user"))
+// for boards installed with the pre-950c71b8b8 template: the controller needs SCHED_FIFO, the camera the video group
+function hostRealtime(board: BoardName): BoardStep {
+    const aos = board === "AOS"
+    return {
+        id: `${board.toLowerCase()}/dimos-host-realtime`,
+        board,
+        title:
+            `${board}: the dimos Host units (dimos-host, dimos-host-router) may run SCHED_FIFO (CAP_SYS_NICE, LimitRTPRIO=99) with the dialout and video groups (a realtime.conf drop-in${
+                aos ? "; user in dialout" : ""
+            }); the next Host restart picks it up, nothing restarted here`,
+        root: true,
+        check: async () => ({
+            todos: [
+                ...filesDiffer(HOST_REALTIME_FILES()),
+                ...(aos && (await inDialout()) ? ["user not in the dialout group"] : []),
+            ],
+            data: { live: aos ? await liveAnswers({ joinDialout: inDialout }) : {} },
+        }),
+        actions: (p) => [
+            ...putAll(HOST_REALTIME_FILES()),
+            daemonReload(),
+            ...(aos
+                ? [onlyIf(p, "joinDialout", inDialout, "user is already in it", [
+                    sys("usermod", "-aG", "dialout", "user"),
+                ])]
+                : []),
+            {
+                kind: "do",
+                text: "nothing restarted: the next dimos Host restart picks the drop-ins up",
+                run: () => console.error("dimos-host-realtime: the next dimos Host restart picks it up"),
+            },
+        ],
+        revert: {
+            check: () =>
+                Promise.resolve(
+                    HOST_UNITS.map((unit) => `/etc/systemd/system/${unit}.service.d/realtime.conf`).filter(exists)
+                        .map((path) => `${path} is there`),
+                ),
+            // user stays in dialout (the vendor's own groups are unknown here)
+            actions: () => [
+                unput(...HOST_UNITS.map((unit) => `/etc/systemd/system/${unit}.service.d/realtime.conf`)),
+                daemonReload(),
+            ],
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------- dimos Hosts
+
+const checkoutOf = (p: Params) => p.dimosCheckout ?? DIMOS_CHECKOUT
+const git = (dir: string, ...args: string[]) => exec(["git", "-C", at(dir), ...args])
+/** runs a command, throwing with its output unless it exits 0 */
+async function must(argv: string[], stdin?: string) {
+    const r = await exec(argv, stdin)
+    if (r.code !== 0) {
+        throw new Error(`${argv.slice(0, 4).join(" ")}: exit ${r.code}: ${r.stderr || r.stdout}`)
+    }
+    return r.stdout
+}
+const sha256Text = async (text: string) =>
+    [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))]
+        .map((b) => b.toString(16).padStart(2, "0")).join("")
+/** a checkout's revision as dimos's code_revision() makes it: the commit, plus a digest of the uncommitted diff */
+async function revisionOf(dir: string): Promise<string> {
+    const commit = await git(dir, "rev-parse", "HEAD")
+    if (commit.code !== 0) {
+        return ""
+    }
+    const diff = (await git(dir, "diff", "HEAD", "--full-index", "--no-ext-diff", "--no-color")).stdout
+    return diff ? `${commit.stdout}+${(await sha256Text(diff)).slice(0, 8)}` : commit.stdout
+}
+const LFS_POINTER = "version https://git-lfs.github.com/spec/v1"
+/** the files under a checkout's M20 assets that are git-lfs pointers (paths relative to the checkout) */
+function lfsPointers(dir: string): string[] {
+    const found: string[] = []
+    const walk = (relative: string) => {
+        let entries: Deno.DirEntry[] = []
+        try {
+            entries = [...Deno.readDirSync(at(`${dir}/${relative}`))]
+        } catch {
+            return
+        }
+        for (const entry of entries) {
+            const path = `${relative}/${entry.name}`
+            if (entry.isDirectory) {
+                walk(path)
+            } else if (entry.isFile && (readText(`${dir}/${path}`) ?? "").startsWith(LFS_POINTER)) {
+                found.push(path)
+            }
+        }
+    }
+    walk(M20_ASSETS)
+    return found.sort()
+}
+/** where a venv's eclipse-zenoh came from (its dist-info's direct_url.json url), "" for the index or none */
+/** eclipse-zenoh in a venv: its version, and its source when it didn't come from the package index (a local wheel) */
+function zenohInstalled(venv: string): { version: string; url: string } | null {
+    try {
+        for (const lib of Deno.readDirSync(at(`${venv}/lib`))) {
+            const site = `${venv}/lib/${lib.name}/site-packages`
+            for (const entry of Deno.readDirSync(at(site))) {
+                const match = entry.name.match(/^eclipse_zenoh-(.*)\.dist-info$/)
+                if (match) {
+                    const url = JSON.parse(readText(`${site}/${entry.name}/direct_url.json`) ?? "{}").url ?? ""
+                    return { version: match[1], url }
+                }
+            }
+        }
+    } catch {
+        // no venv
+    }
+    return null
+}
+/** the eclipse-zenoh version the checkout's uv.lock pins */
+const lockedZenoh = (checkout: string) =>
+    (readText(`${checkout}/uv.lock`) ?? "").match(/\[\[package\]\]\nname = "eclipse-zenoh"\nversion = "([^"]+)"/)
+        ?.[1] ?? ""
+/** a venv whose eclipse-zenoh isn't the locked one from the package index (an older setup's patched wheel) */
+function offLockZenoh(venv: string, checkout: string): boolean {
+    const installed = zenohInstalled(venv)
+    const locked = lockedZenoh(checkout)
+    return !!installed && !!locked && (installed.url !== "" || installed.version !== locked)
+}
+const stockZenoh = (venv: string, checkout: string) =>
+    must([
+        at(UV),
+        "pip",
+        "install",
+        "--reinstall",
+        "--no-deps",
+        "--python",
+        at(`${venv}/bin/python`),
+        `eclipse-zenoh==${lockedZenoh(checkout)}`,
+    ])
+
+const STAGE_LIVE = (p: Params) => ({
+    lfsPull: () => Promise.resolve(lfsPointers(checkoutOf(p)).length > 0),
+    zenohCheckout: () => Promise.resolve(offLockZenoh(`${checkoutOf(p)}/.venv`, checkoutOf(p))),
+    stage: async () => {
+        const staged = await revisionOf(HOST_DEST)
+        return !exists(`${HOST_DEST}/.venv/bin/dimos`) || staged !== (await revisionOf(checkoutOf(p))) ||
+            readText(STAGED_REVISION) !== staged
+    },
+    zenohStaged: () => Promise.resolve(offLockZenoh(`${HOST_DEST}/.venv`, HOST_DEST)),
+    lfsCopy: () => Promise.resolve(lfsPointers(HOST_DEST).length > 0),
+})
+
+/** the boards' copy of the checkout at HOST_DEST (uncommitted changes included), its venv built once on GOS */
+async function stageHost(p: Params) {
+    const src = checkoutOf(p)
+    try {
+        Deno.mkdirSync(at(HOST_DEST), { recursive: true })
+    } catch {
+        await must(["sudo", "-n", "install", "-d", "-o", "user", "-g", "user", HOST_DEST])
+    }
+    if (!exists(`${HOST_DEST}/.git`)) {
+        await must(["git", "init", "-q", at(HOST_DEST)])
+    }
+    // revisions hashed without --full-index carry short blob ids, so short ids match the root's length
+    await must([
+        "git",
+        "-C",
+        at(HOST_DEST),
+        "config",
+        "core.abbrev",
+        String((await must(["git", "-C", at(src), "rev-parse", "--short", "HEAD"])).length),
+    ])
+    // the meshes copied in last time go back to being plain pointers for the checkout
+    const skipped = (await git(HOST_DEST, "ls-files", "-v")).stdout.split("\n").filter((l) => l.startsWith("S "))
+        .map((l) => l.slice(2))
+    if (skipped.length) {
+        await must(["git", "-C", at(HOST_DEST), "update-index", "--no-skip-worktree", ...skipped])
+    }
+    await must(["git", "-C", at(HOST_DEST), "-c", "core.hooksPath=/dev/null", "fetch", "-q", at(src), "HEAD"])
+    await must([
+        "env",
+        "GIT_LFS_SKIP_SMUDGE=1",
+        "git",
+        "-C",
+        at(HOST_DEST),
+        "-c",
+        "advice.detachedHead=false",
+        "checkout",
+        "-q",
+        "--force",
+        "--detach",
+        "FETCH_HEAD",
+    ])
+    const patch = `${HOST_DEST}/.gos_uncommitted.patch`
+    try {
+        await must(["git", "-C", at(src), "diff", "HEAD", "--binary", `--output=${at(patch)}`])
+        if (Deno.statSync(at(patch)).size > 0) {
+            await must(["git", "-C", at(HOST_DEST), "apply", at(patch)])
+        }
+    } finally {
+        if (exists(patch)) {
+            Deno.removeSync(at(patch))
+        }
+    }
+    // the base install is all `dimos host` and native-module launching need: no extras, no dev groups
+    const cache = `${HOST_DEST}/.uv-cache`
+    try {
+        await must([
+            "env",
+            `UV_CACHE_DIR=${at(cache)}`,
+            "nice",
+            "-n",
+            "15",
+            at(UV),
+            "--directory",
+            at(HOST_DEST),
+            "sync",
+            "--frozen",
+            "--no-dev",
+            "--no-default-groups",
+            "--link-mode=copy",
+        ])
+    } finally {
+        if (exists(cache)) {
+            Deno.removeSync(at(cache), { recursive: true })
+        }
+    }
+}
+
+/** real meshes over the staged pointers, skip-worktree so git-lfs-less boards still see the checkout's revision */
+async function copyMeshes(p: Params) {
+    const copied = lfsPointers(HOST_DEST).filter((path) =>
+        !lfsPointers(checkoutOf(p)).includes(path) &&
+        exists(`${checkoutOf(p)}/${path}`)
+    )
+    for (const path of copied) {
+        Deno.copyFileSync(at(`${checkoutOf(p)}/${path}`), at(`${HOST_DEST}/${path}`))
+    }
+    if (copied.length) {
+        await must(["git", "-C", at(HOST_DEST), "update-index", "--skip-worktree", ...copied])
+    }
+}
+
+const gosDimosHostStage: BoardStep = {
+    id: "gos/dimos-host-stage",
+    board: "GOS",
+    title:
+        `GOS: the dimos checkout staged for the boards at ${HOST_DEST} (uncommitted changes too, its base venv built here), the M20 meshes pulled from git-lfs, the locked eclipse-zenoh in both venvs (no patched wheel)`,
+    root: false,
+    check: async (p) => {
+        const src = checkoutOf(p)
+        const missing = !exists(`${src}/.git`)
+            ? `no dimos checkout at ${src} (clone dimos there, or pass --dimos-checkout)`
+            : !exists(UV)
+            ? `no uv at ${UV} (dimos's install puts it there)`
+            : ""
+        if (missing) {
+            return { todos: [missing], data: { missing } }
+        }
+        const live = await liveAnswers(STAGE_LIVE(p))
+        return {
+            todos: [
+                ...(live.lfsPull ? [`${lfsPointers(src).length} M20 assets in ${src} are git-lfs pointers`] : []),
+                ...(live.zenohCheckout ? [`eclipse-zenoh in ${src}/.venv isn't uv.lock's from the package index`] : []),
+                ...(live.stage ? [`${HOST_DEST} isn't staged at ${src}'s revision`] : []),
+                ...(live.zenohStaged && !live.stage
+                    ? [`eclipse-zenoh in ${HOST_DEST}/.venv isn't uv.lock's from the package index`]
+                    : []),
+                ...(live.lfsCopy && !live.stage
+                    ? [`${lfsPointers(HOST_DEST).length} M20 assets in ${HOST_DEST} are git-lfs pointers`]
+                    : []),
+            ],
+            data: { live },
+        }
+    },
+    actions: (p) => {
+        const src = checkoutOf(p)
+        const live = STAGE_LIVE(p)
+        return [
+            onlyIf(p, "lfsPull", live.lfsPull, "the M20 assets are real files", [{
+                kind: "do",
+                text: `git -C ${src} lfs pull --include=${M20_ASSETS}/**`,
+                run: async () => {
+                    await must(["git", "-C", at(src), "lfs", "pull", `--include=${M20_ASSETS}/**`])
+                },
+            }]),
+            // dimos turns zenoh's shared memory off (zenoh_shm=False), so an older setup's patched wheel goes back to the lock's
+            onlyIf(p, "zenohCheckout", live.zenohCheckout, `${src}/.venv has uv.lock's`, [{
+                kind: "do",
+                text:
+                    `${UV} pip install --reinstall --no-deps --python ${src}/.venv/bin/python eclipse-zenoh==<uv.lock's>`,
+                run: async () => {
+                    await stockZenoh(`${src}/.venv`, src)
+                },
+            }]),
+            {
+                kind: "do",
+                text:
+                    `(only if not staged at the checkout's revision) ${HOST_DEST} owned by user (sudo -n install -d if need be); git init there; git fetch ${src} HEAD; GIT_LFS_SKIP_SMUDGE=1 git checkout --force --detach FETCH_HEAD; git apply ${src}'s uncommitted diff; UV_CACHE_DIR=${HOST_DEST}/.uv-cache nice -n 15 ${UV} sync --frozen --no-dev --no-default-groups --link-mode=copy; the cache removed`,
+                run: async () => {
+                    if (await live.stage()) {
+                        await stageHost(p)
+                    }
+                },
+            },
+            {
+                kind: "do",
+                text:
+                    `(only if it isn't uv.lock's) ${UV} pip install --reinstall --no-deps --python ${HOST_DEST}/.venv/bin/python eclipse-zenoh==<uv.lock's>`,
+                run: async () => {
+                    if (await live.zenohStaged()) {
+                        await stockZenoh(`${HOST_DEST}/.venv`, HOST_DEST)
+                    }
+                },
+            },
+            {
+                kind: "do",
+                text:
+                    `copy ${src}'s real M20 assets over ${HOST_DEST}'s git-lfs pointers (the boards have no git-lfs), then git update-index --skip-worktree on them so the boards' revision stays the checkout's`,
+                run: () => copyMeshes(p),
+            },
+            {
+                kind: "do",
+                text:
+                    `write ${HOST_DEST}'s revision to ${STAGED_REVISION} (if it changed): the boards restart their Host when it does`,
+                run: async () => {
+                    const revision = await revisionOf(HOST_DEST)
+                    if (readText(STAGED_REVISION) !== revision) {
+                        Deno.writeTextFileSync(at(STAGED_REVISION), revision)
+                    }
+                },
+            },
+        ]
+    },
+}
+
+// GOS rsyncs to the boards as user, with its own key (setup puts it on AOS and NOS first: gos/user-key, aos/trust-gos)
+const SYNC_BOARDS: [string, string][] = [["AOS", AOS_IP], ["NOS", NOS_IP]]
+const SSH_OPTIONS = [
+    "-o",
+    "BatchMode=yes",
+    // every M20 has these addresses, so their host keys aren't pinned
+    "-o",
+    "StrictHostKeyChecking=no",
+    "-o",
+    "UserKnownHostsFile=/dev/null",
+    "-o",
+    "LogLevel=ERROR",
+]
+/** the three copies to a board: uv, uv's Pythons (the venv's interpreter), the staged checkout + venv */
+const syncs = (ip: string): string[][] => [
+    [at(UV), `user@${ip}:.local/bin/uv`],
+    [`${at(UV_PYTHON)}/`, `user@${ip}:.local/share/uv/python/`],
+    ["--delete", "--exclude", "/logs", "--exclude", "/.env", `${at(HOST_DEST)}/`, `user@${ip}:${HOST_DEST}/`],
+]
+/** those whose source is on GOS (uv may use a system Python: no uv Pythons) */
+const presentSyncs = (ip: string) => syncs(ip).filter((args) => exists(args.at(-2)!))
+const rsync = (args: string[], dryRun = false) =>
+    exec([
+        "nice",
+        "rsync",
+        "-a",
+        ...(dryRun ? ["--dry-run", "--itemize-changes"] : []),
+        "-e",
+        `ssh ${SSH_OPTIONS.join(" ")}`,
+        ...args,
+    ])
+const sshTo = (ip: string, command: string, stdin?: string) =>
+    exec(["ssh", ...SSH_OPTIONS, `user@${ip}`, command], stdin)
+
+const gosUserKey: BoardStep = {
+    id: "gos/user-key",
+    board: "GOS",
+    title:
+        "GOS: its own ssh key (~/.ssh/id_ed25519), which AOS and NOS trust so GOS can copy the dimos Hosts' files there",
+    root: false,
+    check: () => {
+        const key = readText("/home/user/.ssh/id_ed25519.pub")?.trim()
+        return Promise.resolve({ todos: key ? [] : ["GOS's user has no ssh key"], data: { gosKey: key } })
+    },
+    actions: () => [{
+        kind: "do",
+        text: "ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519 (only if there's no key)",
+        run: async () => {
+            if (!exists("/home/user/.ssh/id_ed25519")) {
+                Deno.mkdirSync(at("/home/user/.ssh"), { recursive: true, mode: 0o700 })
+                await must(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", at("/home/user/.ssh/id_ed25519")])
+            }
+        },
+    }],
+}
+
+const gosDimosHostSync: BoardStep = {
+    id: "gos/dimos-host-sync",
+    board: "GOS",
+    title: `GOS: its staged ${HOST_DEST}, uv and uv's Pythons rsynced to AOS and NOS (the same paths there)`,
+    root: false,
+    check: async () => {
+        if (!exists(STAGED_REVISION)) {
+            const missing = `nothing staged at ${HOST_DEST} yet (gos/dimos-host-stage)`
+            return { todos: [missing], data: { missing } }
+        }
+        const todos: string[] = []
+        for (const [name, ip] of SYNC_BOARDS) {
+            if ((await sshTo(ip, "true")).code !== 0) {
+                todos.push(`GOS can't ssh to ${name} (${ip}) with its own key`)
+                continue
+            }
+            for (const args of presentSyncs(ip)) {
+                const r = await rsync(args, true)
+                const changes = r.stdout.split("\n").filter(Boolean).length
+                if (r.code !== 0 || changes) {
+                    todos.push(
+                        `${name}: ${args.at(-1)} ${
+                            r.code ? `can't be compared (rsync exit ${r.code})` : `differs (${changes} changes)`
+                        }`,
+                    )
+                }
+            }
+        }
+        return { todos }
+    },
+    actions: () =>
+        SYNC_BOARDS.flatMap(([name, ip]) => [
+            {
+                kind: "do" as const,
+                text:
+                    `ssh ${name} (${ip}): sudo -S install -d -o user -g user ${HOST_DEST} (the board password on stdin), mkdir -p ~/.local/bin ~/.local/share/uv/python`,
+                run: async () => {
+                    const r = await sshTo(
+                        ip,
+                        `sudo -S -p '' install -d -o user -g user ${HOST_DEST} && mkdir -p .local/bin .local/share/uv/python`,
+                        `${BOARD_PASSWORD}\n`,
+                    )
+                    if (r.code !== 0) {
+                        throw new Error(`${name}: ${r.stderr || r.stdout || `ssh exit ${r.code}`}`)
+                    }
+                },
+            },
+            ...syncs(ip).map((args) => ({
+                kind: "do" as const,
+                text: `nice rsync -a ${args.join(" ")}${args.length === 2 ? " (if it's on GOS)" : ""}`,
+                run: async () => {
+                    if (!exists(args.at(-2)!)) {
+                        return
+                    }
+                    const r = await rsync(args)
+                    if (r.code !== 0) {
+                        throw new Error(`rsync to ${name}: exit ${r.code}: ${r.stderr}`)
+                    }
+                },
+            })),
+        ]),
+}
+
+/** the board's dimos Host units (dimos_host.ts) installed and the Host running the staged revision */
+function dimosHost(board: BoardName): BoardStep {
+    const name = board === "GOS" ? "gos" : "aos"
+    const unit = "dimos-host.service"
+    const files = (p: Params) =>
+        Object.entries(hostUnits(name, p)).map(([unitName, text]) => ({
+            path: `${UNIT_DIR}/${unitName}`,
+            content: text,
+            mode: 0o644,
+        }))
+    const home = (p: Params) => board === "GOS" ? checkoutOf(p) : HOST_DEST
+    const staleRevision = () => Promise.resolve(readText(STARTED_REVISION) !== readText(STAGED_REVISION))
+    const live = { enable: () => notEnabledNow(unit), stale: staleRevision }
+    return {
+        id: `${name}/dimos-host`,
+        board,
+        title: `${board}: its dimos Host (${unit}: zenoh router + fragment supervisor, run from ${
+            board === "GOS" ? "the checkout" : HOST_DEST
+        }), restarted when its unit or the staged revision changed`,
+        root: true,
+        check: async (p) => {
+            if (!exists(`${home(p)}/.venv/bin/dimos`) || !exists(STAGED_REVISION)) {
+                const missing = `no staged dimos at ${home(p)} yet (gos/dimos-host-stage${
+                    board === "AOS" ? ", gos/dimos-host-sync" : ""
+                })`
+                return { todos: [missing], data: { missing } }
+            }
+            return {
+                todos: [
+                    ...filesDiffer(files(p)),
+                    ...(await notEnabled(unit)),
+                    ...((await active(unit)) ? [] : [`${unit} not running`]),
+                    ...((await staleRevision()) ? [`${unit} started before the staged revision`] : []),
+                ],
+                data: { live: await liveAnswers(live) },
+            }
+        },
+        actions: (p) => [
+            ...putAll(files(p)),
+            daemonReload(),
+            onlyIf(p, "enable", live.enable, "it's already enabled", [sys("systemctl", "enable", unit)]),
+            {
+                kind: "do",
+                text:
+                    `systemctl restart ${unit} only if its unit changed above, it isn't running, or it started before the staged revision (a Host reads its revision once, at start); then note that revision in ${STARTED_REVISION}`,
+                run: async () => {
+                    if (
+                        changedPaths.some((path) => path.startsWith(`${UNIT_DIR}/dimos-host`)) ||
+                        !(await active(unit)) ||
+                        (await staleRevision())
+                    ) {
+                        await must(["systemctl", "restart", unit])
+                    }
+                    if (await staleRevision()) {
+                        // no backup: it changes with every new revision
+                        const dir = STARTED_REVISION.replace(/\/[^/]*$/, "")
+                        Deno.mkdirSync(at(dir), { recursive: true })
+                        Deno.writeTextFileSync(at(STARTED_REVISION), readText(STAGED_REVISION) ?? "")
+                        const owner = Deno.statSync(at("/home/user"))
+                        Deno.chownSync(at(STARTED_REVISION), owner.uid!, owner.gid!)
+                    }
+                },
+            },
+        ],
+        revert: {
+            check: (p) => Promise.resolve(files(p).filter((f) => exists(f.path)).map((f) => `${f.path} is there`)),
+            // the staged files stay
+            actions: (p) => [
+                {
+                    kind: "do",
+                    text: `systemctl disable --now ${unit} (if installed)`,
+                    run: async () => {
+                        if (exists(`${UNIT_DIR}/${unit}`)) {
+                            await must(["systemctl", "disable", "--now", unit])
+                        }
+                    },
+                },
+                unput(...files(p).map((f) => f.path), STARTED_REVISION),
+                daemonReload(),
+            ],
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------- walking policies
+
+/** the policies rl_deploy carries, as the files they go to (read at check / apply time, on AOS) */
+const policyFiles = (): FileSpec[] =>
+    extractPolicies(Deno.readFileSync(at(RL_DEPLOY))).map((policy) => ({
+        path: `${POLICY_DIR}/${policy.file}`,
+        content: policy.bytes,
+        mode: 0o644,
+    }))
+
+const aosWalkingPolicies: BoardStep = {
+    id: "aos/walking-policies",
+    board: "AOS",
+    title:
+        `AOS: the vendor walking policies (the ONNX models inside ${RL_DEPLOY}) read out into ${POLICY_DIR}, where dimos's M20 controller (--m20controller.policy-dir) loads them`,
+    root: true,
+    check: () => {
+        if (!exists(RL_DEPLOY)) {
+            const missing = `no rl_deploy at ${RL_DEPLOY} on AOS`
+            return Promise.resolve({ todos: [missing], data: { missing } })
+        }
+        const files = policyFiles()
+        return Promise.resolve({
+            todos: files.length ? filesDiffer(files) : [`no __policy_* models found in ${RL_DEPLOY}`],
+        })
+    },
+    actions: () => [{
+        kind: "do",
+        text:
+            `read each __policy_<name>_ ONNX model out of ${RL_DEPLOY} (its ELF symbol table) and write it as ${POLICY_DIR}/<name>.onnx (0644; only those missing or different)`,
+        run: () => {
+            const files = policyFiles()
+            if (!files.length) {
+                throw new Error(`no __policy_* models found in ${RL_DEPLOY}`)
+            }
+            files.forEach((f) => put(f.path, f.content, f.mode))
+        },
+    }],
+    revert: {
+        check: () =>
+            Promise.resolve(
+                exists(RL_DEPLOY) ? policyFiles().filter((f) => exists(f.path)).map((f) => `${f.path} is there`) : [],
+            ),
+        actions: () => [{
+            kind: "do",
+            text: `remove the ${POLICY_DIR}/<name>.onnx files rl_deploy's models went to (those that are there)`,
+            run: () => removeFiles(policyFiles().map((f) => f.path)),
+        }],
+    },
+}
+
+// ---------------------------------------------------------------------------------------------------- rust_on / vendor_on
+
+const switchFiles = (p: Params): FileSpec[] => [
+    ...SWITCH_SCRIPTS.map((name) => file(`${SWITCH_DIR}/${name}`, `gos/switch/${name}`, 0o755)),
+    { path: `${SWITCH_DIR}/config.sh`, content: switchConfig(checkoutOf(p)), mode: 0o644 },
+]
+
+const gosRustSwitch: BoardStep = {
+    id: "gos/rust-switch",
+    board: "GOS",
+    title:
+        `GOS: m20tool rust_on / vendor_on's scripts in ${SWITCH_DIR} (stop the vendor units, NOS's Host as the router, restart the Hosts, \`dimos run m20\` with the controller walking; and back), and ${SWITCH_CONF} for your premap (only if missing)`,
+    root: false,
+    check: (p) =>
+        Promise.resolve({
+            todos: [...filesDiffer(switchFiles(p)), ...(exists(SWITCH_CONF) ? [] : [`${SWITCH_CONF} missing`])],
+        }),
+    actions: (p) => [
+        ...putAll(switchFiles(p)),
+        {
+            kind: "do",
+            text:
+                `write ${SWITCH_CONF} from board_files/gos/switch/switch.conf (only if it's missing: it's yours to edit)`,
+            run: () => {
+                if (!exists(SWITCH_CONF)) {
+                    put(SWITCH_CONF, fileText("gos/switch/switch.conf"), 0o644)
+                }
+            },
+        },
+    ],
+    revert: {
+        // your switch.conf stays
+        check: (p) => Promise.resolve(switchFiles(p).filter((f) => exists(f.path)).map((f) => `${f.path} is there`)),
+        actions: (p) => [unput(...switchFiles(p).map((f) => f.path))],
+    },
+}
+
+/** dimos's old chrony clock sync out of chrony.conf (chrony.ts); chrony restarted only if it runs and that changed */
+function chrony(board: BoardName): BoardStep {
+    const text = () => readText(CHRONY_CONF) ?? ""
+    const restart = (p: Params, before: () => string) =>
+        onlyIf(
+            p,
+            "chronyRestart",
+            async () => effectiveLines(before()) !== effectiveLines(text()) && (await active("chrony.service")),
+            "chrony isn't running, or the lines it reads didn't change",
+            [sys("systemctl", "restart", "chrony.service")],
+        )
+    return {
+        id: `${board.toLowerCase()}/chrony`,
+        board,
+        title:
+            `${board}: dimos's old chrony clock sync out of ${CHRONY_CONF} (its dimos-m20-clock blocks removed, the stock pools it commented out back; the boards' clock is PTP)`,
+        root: true,
+        check: async () => ({
+            todos: withoutDimosClock(text()) === text()
+                ? []
+                : [`${CHRONY_CONF} has a dimos-m20-clock block or #dimos-disabled lines`],
+            data: {
+                live: {
+                    chronyRestart: effectiveLines(withoutDimosClock(text())) !== effectiveLines(text()) &&
+                        (await active("chrony.service")),
+                },
+            },
+        }),
+        actions: (p) => {
+            let before = ""
+            return [
+                {
+                    kind: "do",
+                    text:
+                        `keep ${CHRONY_CONF} as ${CHRONY_ORIGINAL} (the first time), then drop its "# dimos-m20-clock[-master] BEGIN" ... "END" blocks and the "#dimos-disabled " in front of its pools`,
+                    run: () => {
+                        before = text()
+                        const after = withoutDimosClock(before)
+                        if (after !== before) {
+                            if (!exists(CHRONY_ORIGINAL)) {
+                                Deno.copyFileSync(at(CHRONY_CONF), at(CHRONY_ORIGINAL))
+                            }
+                            put(CHRONY_CONF, after, Deno.statSync(at(CHRONY_CONF)).mode! & 0o777)
+                        }
+                    },
+                },
+                restart(p, () => before),
+            ]
+        },
+        revert: {
+            check: () => Promise.resolve(exists(CHRONY_ORIGINAL) ? [`${CHRONY_ORIGINAL} is there to put back`] : []),
+            actions: (p) => {
+                let before = ""
+                return [
+                    {
+                        kind: "do",
+                        text: `put ${CHRONY_ORIGINAL} back as ${CHRONY_CONF}, then remove it`,
+                        run: () => {
+                            before = text()
+                            if (exists(CHRONY_ORIGINAL)) {
+                                put(
+                                    CHRONY_CONF,
+                                    readText(CHRONY_ORIGINAL)!,
+                                    Deno.statSync(at(CHRONY_CONF)).mode! & 0o777,
+                                )
+                                Deno.removeSync(at(CHRONY_ORIGINAL))
+                            }
+                        },
+                    },
+                    restart(p, () => before),
+                ]
+            },
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------- queries
 
 const query = (id: string, board: BoardName, root: boolean, run: (p: Params) => Promise<CheckResult>): BoardStep => ({
@@ -1155,6 +2166,12 @@ export const STEPS: BoardStep[] = [
     authorizedKey("gos/ssh-key", "GOS", "this computer's key on GOS", (p) => p.pubkey),
     authorizedKey("aos/ssh-key", "AOS", "this computer's key on AOS", (p) => p.pubkey),
     authorizedKey("gos/trust-aos", "GOS", "GOS trusts AOS's root key (AOS's clock asks GOS)", (p) => p.aosRootKey),
+    authorizedKey(
+        "aos/trust-gos",
+        "AOS",
+        "AOS trusts GOS's user key (GOS copies the dimos Hosts' files)",
+        (p) => p.gosKey,
+    ),
     docs("GOS"),
     docs("AOS"),
     usbEthernet,
@@ -1170,6 +2187,23 @@ export const STEPS: BoardStep[] = [
     bands,
     gosAllCores,
     aosCameraCores,
+    chrony("GOS"),
+    chrony("AOS"),
+    gosRsdriver,
+    aosOldCamera,
+    aosRockchipMedia,
+    hostRealtime("GOS"),
+    hostRealtime("AOS"),
+    aosVendorCpuset,
+    aosCtrlmcuHideTailscale,
+    aosCtrlmcuFrames,
+    gosDimosHostStage,
+    gosUserKey,
+    gosDimosHostSync,
+    dimosHost("GOS"),
+    dimosHost("AOS"),
+    aosWalkingPolicies,
+    gosRustSwitch,
     wifi,
     usbWifi,
     aosUplink,
