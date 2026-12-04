@@ -21,12 +21,12 @@ export type HostName = "gos" | "aos" | "nos" | "nos-router"
 export const HOST_NAMES: HostName[] = ["gos", "aos", "nos", "nos-router"]
 /** where a Host runs: HOST__CPUS, HOST__FRAGMENT_CPUS (empty = every core), nice level, zenoh rx threads (unset = zenoh's) */
 export type Placement = { cpus: string; fragmentCpus: string; nice: number; rxThreads?: number }
-/** install_dimos_host.sh's values; NOS's router on core 6 alone (dimSLAM 4-5, Airy drivers 7, the rest of its fragments 0-3), nice 0, 4 rx threads */
+/** NOS's router and its unpinned fragments on 0-3, off dimSLAM's 4-5 and the Airy drivers' 7 (isolcpus: an unpinned lidar reader there drops sweeps), nice 0, 4 rx threads */
 export const DEFAULT_PLACEMENT: Record<HostName, Placement> = {
     gos: { cpus: "0-7", fragmentCpus: "", nice: 10 },
     aos: { cpus: "1-3", fragmentCpus: "", nice: 10 },
     nos: { cpus: "0-3", fragmentCpus: "", nice: 10 },
-    "nos-router": { cpus: "6", fragmentCpus: "0-3", nice: 0, rxThreads: 4 },
+    "nos-router": { cpus: "0-3", fragmentCpus: "0-3", nice: 0, rxThreads: 4 },
 }
 export const placementOf = (p: Params, name: HostName): Placement => ({
     ...DEFAULT_PLACEMENT[name],

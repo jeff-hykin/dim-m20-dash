@@ -186,15 +186,16 @@ cores), `HOST__FRAGMENT_CPUS` (its fragments until their modules pin themselves;
 NOS's router `ZENOH_RUNTIME=(rx:(worker_threads:N))`. `CPUAffinity=` places the Host on any dimos; `HOST__CPUS` and
 `HOST__FRAGMENT_CPUS` need a dimos with branch `jeff/feat/host_cpus`. `CPUAffinity=` is an affinity mask, not a cpuset,
 so modules that pin themselves (the Airy drivers, dimSLAM: their `cpus`) still move to their own cores; on an older
-dimos the other fragments stay on their Host's cores (on NOS's router: core 6), on a newer one they move to
-`HOST__FRAGMENT_CPUS`.
+dimos the other fragments stay on their Host's cores, on a newer one they move to `HOST__FRAGMENT_CPUS`. NOS's router
+stays off 4-7: dimSLAM's filter has 4 alone, the Airy drivers 7, and with isolcpus anything unpinned that shared a core
+there (the dock detector did, on 6) cost a quarter of the sweeps on their way to dimSLAM.
 
-| Host         | `CPUAffinity=` / `HOST__CPUS`           | `HOST__FRAGMENT_CPUS` | Nice | rx threads |
-| ------------ | --------------------------------------- | --------------------- | ---- | ---------- |
-| `gos`        | 0-7 (0-3,6-7 with dimSLAM on GOS)       | (every core)          | 10   | zenoh's    |
-| `aos`        | 1-3                                     | (every core)          | 10   | zenoh's    |
-| `nos`        | 0-3                                     | (every core)          | 10   | zenoh's    |
-| `nos-router` | 6 (dimSLAM has 4-5, the Airy drivers 7) | 0-3                   | 0    | 4          |
+| Host         | `CPUAffinity=` / `HOST__CPUS`             | `HOST__FRAGMENT_CPUS` | Nice | rx threads |
+| ------------ | ----------------------------------------- | --------------------- | ---- | ---------- |
+| `gos`        | 0-7 (0-3,6-7 with dimSLAM on GOS)         | (every core)          | 10   | zenoh's    |
+| `aos`        | 1-3                                       | (every core)          | 10   | zenoh's    |
+| `nos`        | 0-3                                       | (every core)          | 10   | zenoh's    |
+| `nos-router` | 0-3 (dimSLAM has 4-5, the Airy drivers 7) | 0-3                   | 0    | 4          |
 
 The Host steps (`gos/dimos-host`, `aos/dimos-host`, `nos/dimos-host`) remove any `*.conf` in a Host unit's
 `<unit>.service.d/` that m20tool didn't write (all but `*-dimos-host-realtime`'s `realtime.conf`): a hand-made one

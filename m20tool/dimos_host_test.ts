@@ -8,7 +8,7 @@ import { DEFAULT_PLACEMENT, hostParamsFrom, hostUnits, nosHostShell } from "./di
 const here = new URL(".", import.meta.url).pathname
 const MAIN = `${here}main.ts`
 
-Deno.test("units: NOS's router on core 6 (CPUAffinity= and HOST__CPUS, its fragments 0-3) at nice 0 with 4 rx threads, every Host LimitMEMLOCK=infinity and realtime", () => {
+Deno.test("units: NOS's router on cores 0-3 (CPUAffinity= and HOST__CPUS, its fragments 0-3) at nice 0 with 4 rx threads, every Host LimitMEMLOCK=infinity and realtime", () => {
     const nos = hostUnits("nos", {})
     const router = nos["dimos-host-router.service"]
     for (
@@ -17,8 +17,8 @@ Deno.test("units: NOS's router on core 6 (CPUAffinity= and HOST__CPUS, its fragm
             "ExecStart=/var/opt/robot/data/dimos_host/.venv/bin/dimos host start --foreground",
             "Environment=HOST__LISTEN=tcp/127.0.0.1:7447,tcp/10.21.31.106:7447,tcp/10.21.33.106:7448",
             "Environment=HOST__NAME=nos HOST__TAGS=board=nos,m20 HOST__CONNECT=tcp/10.21.31.104:7447 HOST__AUTODISCOVERY=false HOST__GOSSIP=false",
-            "CPUAffinity=6",
-            "Environment=HOST__CPUS=6",
+            "CPUAffinity=0-3",
+            "Environment=HOST__CPUS=0-3",
             "Environment=HOST__FRAGMENT_CPUS=0-3",
             "Nice=0",
             "Environment=ZENOH_RUNTIME=(rx:(worker_threads:4))",
