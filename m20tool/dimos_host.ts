@@ -14,27 +14,31 @@ export const STAGED_REVISION = `${HOST_DEST}/.git/m20tool-revision`
 export const STARTED_REVISION = "/home/user/.local/state/m20tool/dimos-host-revision"
 export const BRIDGE = "drdds-zenoh-bridge.service"
 export const UNIT_DIR = "/etc/systemd/system"
+/** the one drop-in in a Host unit's <unit>.d/ that m20tool writes (its *-dimos-host-realtime step); the rest go */
+export const HOST_OWN_DROPIN = "realtime.conf"
 
 export type HostName = "gos" | "aos" | "nos" | "nos-router"
 export const HOST_NAMES: HostName[] = ["gos", "aos", "nos", "nos-router"]
 /** where a Host runs: HOST__CPUS, HOST__FRAGMENT_CPUS (empty = every core), nice level, zenoh rx threads (unset = zenoh's) */
 export type Placement = { cpus: string; fragmentCpus: string; nice: number; rxThreads?: number }
-/** install_dimos_host.sh's values; NOS's router on core 6 alone (dimSLAM 4-5, Airy drivers 7), nice 0, 4 rx threads */
+/** install_dimos_host.sh's values; NOS's router on core 6 alone (dimSLAM 4-5, Airy drivers 7, the rest of its fragments 0-3), nice 0, 4 rx threads */
 export const DEFAULT_PLACEMENT: Record<HostName, Placement> = {
     gos: { cpus: "0-7", fragmentCpus: "", nice: 10 },
     aos: { cpus: "1-3", fragmentCpus: "", nice: 10 },
     nos: { cpus: "0-3", fragmentCpus: "", nice: 10 },
-    "nos-router": { cpus: "6", fragmentCpus: "", nice: 0, rxThreads: 4 },
+    "nos-router": { cpus: "6", fragmentCpus: "0-3", nice: 0, rxThreads: 4 },
 }
 export const placementOf = (p: Params, name: HostName): Placement => ({
     ...DEFAULT_PLACEMENT[name],
     ...p.hostPlacement?.[name],
 })
 
-/** the one place a Host's placement goes into its unit (needs a dimos with HOST__CPUS: jeff/feat/host_cpus) */
+/** the one place a Host's placement goes into its unit: CPUAffinity= for any dimos, HOST__* for one with jeff/feat/host_cpus */
 export function placementLines(placement: Placement): string[] {
     return [
-        "# Where the Host and its zenoh router run, and its fragments' cores until their modules pin themselves",
+        "# Where the Host and its zenoh router run (CPUAffinity=: any dimos; HOST__CPUS: a dimos with jeff/feat/host_cpus),",
+        "# and its fragments' cores until their modules pin themselves (an older dimos leaves them on the Host's cores)",
+        ...(placement.cpus ? [`CPUAffinity=${placement.cpus}`] : []),
         `Environment=HOST__CPUS=${placement.cpus}`,
         `Environment=HOST__FRAGMENT_CPUS=${placement.fragmentCpus}`,
         `Nice=${placement.nice}`,
@@ -151,6 +155,11 @@ export function nosHostShell(mode: "check" | "apply" | "revert-check" | "revert"
         `t=$(mktemp -d)`,
         ...names.map((name) => `cat > "$t/${name}" <<'M20TOOL_UNIT'\n${units[name]}M20TOOL_UNIT`),
     ]
+    // drop-ins m20tool didn't write override the unit (realtime.conf is *-dimos-host-realtime's)
+    const eachForeignDropin = (body: string) =>
+        `for u in ${
+            names.join(" ")
+        }; do for f in "$d/$u.d"/*.conf; do [ -e "$f" ] && [ "\${f##*/}" != ${HOST_OWN_DROPIN} ] || continue; p="${UNIT_DIR}/$u.d/\${f##*/}"; ${body}; done; done`
     const enabled = (unit: string) => `[ "$(systemctl is-enabled ${unit} 2>/dev/null)" = enabled ]`
     const sameRevision = `[ "$(cat "$started" 2>/dev/null)" = "$(cat "$staged")" ]`
     if (mode === "check") {
@@ -162,6 +171,7 @@ export function nosHostShell(mode: "check" | "apply" | "revert-check" | "revert"
                 names.join(" ")
             }; do cmp -s "$t/$u" "$d/$u" || echo "todo ${UNIT_DIR}/$u missing or different"; done`,
             `rm -rf "$t"`,
+            eachForeignDropin(`echo "todo $p: a drop-in m20tool didn't write (removed on apply)"`),
             `${enabled("$want")} || echo "todo $want not enabled"`,
             `! ${enabled("$other")} || echo "todo $other enabled (it conflicts with $want)"`,
             `systemctl is-active -q $want || echo "todo $want not running"`,
@@ -178,6 +188,7 @@ export function nosHostShell(mode: "check" | "apply" | "revert-check" | "revert"
                 names.join(" ")
             }; do cmp -s "$t/$u" "$d/$u" || { mkdir -p "$d"; cp "$t/$u" "$d/$u"; chmod 644 "$d/$u"; changed=1; }; done`,
             `rm -rf "$t"`,
+            eachForeignDropin(`rm -f "$f"; echo "removed $p"; changed=1`),
             `[ -z "$changed" ] || systemctl daemon-reload`,
             `! ${enabled("$other")} || systemctl disable $other`,
             `${enabled("$want")} || systemctl enable $want`,

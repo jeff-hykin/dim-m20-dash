@@ -181,17 +181,25 @@ the stage removes any left in the staged copy, where they'd go stale.
 Every Host unit has `LimitMEMLOCK=infinity` (zenoh's shared memory mlocks its segments and silently drops samples past
 the cap, eclipse-zenoh/zenoh#2788), `CAP_NET_RAW CAP_SYS_NICE`, `LimitRTPRIO=99` and the dialout + video groups (so
 `*/dimos-host-realtime` adds nothing on boards installed this way). Where each Host runs is configuration, in one place
-(`placementLines` in `dimos_host.ts`): `HOST__CPUS` (the Host and its zenoh router), `HOST__FRAGMENT_CPUS` (its
-fragments until their modules pin themselves; empty = every core), `Nice=`, and on NOS's router
-`ZENOH_RUNTIME=(rx:(worker_threads:N))`. No `CPUAffinity=`: the Host pins itself, so this **needs a dimos with
-`HOST__CPUS` (branch `jeff/feat/host_cpus`)**; an older dimos ignores those two settings and runs unpinned.
+(`placementLines` in `dimos_host.ts`): `CPUAffinity=` and `HOST__CPUS` (the Host and its zenoh router; both the same
+cores), `HOST__FRAGMENT_CPUS` (its fragments until their modules pin themselves; empty = every core), `Nice=`, and on
+NOS's router `ZENOH_RUNTIME=(rx:(worker_threads:N))`. `CPUAffinity=` places the Host on any dimos; `HOST__CPUS` and
+`HOST__FRAGMENT_CPUS` need a dimos with branch `jeff/feat/host_cpus`. `CPUAffinity=` is an affinity mask, not a cpuset,
+so modules that pin themselves (the Airy drivers, dimSLAM: their `cpus`) still move to their own cores; on an older
+dimos the other fragments stay on their Host's cores (on NOS's router: core 6), on a newer one they move to
+`HOST__FRAGMENT_CPUS`.
 
-| Host         | `HOST__CPUS`                            | `HOST__FRAGMENT_CPUS` | Nice | rx threads |
+| Host         | `CPUAffinity=` / `HOST__CPUS`           | `HOST__FRAGMENT_CPUS` | Nice | rx threads |
 | ------------ | --------------------------------------- | --------------------- | ---- | ---------- |
 | `gos`        | 0-7 (0-3,6-7 with dimSLAM on GOS)       | (every core)          | 10   | zenoh's    |
 | `aos`        | 1-3                                     | (every core)          | 10   | zenoh's    |
 | `nos`        | 0-3                                     | (every core)          | 10   | zenoh's    |
-| `nos-router` | 6 (dimSLAM has 4-5, the Airy drivers 7) | (every core)          | 0    | 4          |
+| `nos-router` | 6 (dimSLAM has 4-5, the Airy drivers 7) | 0-3                   | 0    | 4          |
+
+The Host steps (`gos/dimos-host`, `aos/dimos-host`, `nos/dimos-host`) remove any `*.conf` in a Host unit's
+`<unit>.service.d/` that m20tool didn't write (all but `*-dimos-host-realtime`'s `realtime.conf`): a hand-made one
+overrides the placement (NOS's router once had an `rx.conf` with `CPUAffinity=4-7`, which put it on the Airy drivers'
+core). The check lists them (so does a dry run), and the apply prints each one it removed.
 
 `--host-cpus <host>=<cores>`, `--host-fragment-cpus <host>=<cores>`, `--host-nice <host>=<n>` (each repeatable) and
 `--router-rx-threads <n>` change them, on `setup` and `setup-step`.

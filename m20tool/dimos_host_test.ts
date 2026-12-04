@@ -8,7 +8,7 @@ import { DEFAULT_PLACEMENT, hostParamsFrom, hostUnits, nosHostShell } from "./di
 const here = new URL(".", import.meta.url).pathname
 const MAIN = `${here}main.ts`
 
-Deno.test("units: NOS's router on core 6 at nice 0 with 4 rx threads, every Host LimitMEMLOCK=infinity and realtime, no CPUAffinity", () => {
+Deno.test("units: NOS's router on core 6 (CPUAffinity= and HOST__CPUS, its fragments 0-3) at nice 0 with 4 rx threads, every Host LimitMEMLOCK=infinity and realtime", () => {
     const nos = hostUnits("nos", {})
     const router = nos["dimos-host-router.service"]
     for (
@@ -17,8 +17,9 @@ Deno.test("units: NOS's router on core 6 at nice 0 with 4 rx threads, every Host
             "ExecStart=/var/opt/robot/data/dimos_host/.venv/bin/dimos host start --foreground",
             "Environment=HOST__LISTEN=tcp/127.0.0.1:7447,tcp/10.21.31.106:7447,tcp/10.21.33.106:7448",
             "Environment=HOST__NAME=nos HOST__TAGS=board=nos,m20 HOST__CONNECT=tcp/10.21.31.104:7447 HOST__AUTODISCOVERY=false HOST__GOSSIP=false",
+            "CPUAffinity=6",
             "Environment=HOST__CPUS=6",
-            "Environment=HOST__FRAGMENT_CPUS=",
+            "Environment=HOST__FRAGMENT_CPUS=0-3",
             "Nice=0",
             "Environment=ZENOH_RUNTIME=(rx:(worker_threads:4))",
         ]
@@ -46,7 +47,9 @@ Deno.test("units: NOS's router on core 6 at nice 0 with 4 rx threads, every Host
     assertStringIncludes(gos, "Environment=HOST__LISTEN=tcp/127.0.0.1:7447,tcp/10.21.31.104:7447\n")
     assertStringIncludes(gos, "Environment=HOST__CPUS=0-7\n")
     for (const text of [router, vendor, aos, gos]) {
-        assert(!text.includes("CPUAffinity"), text)
+        // CPUAffinity= (any dimos) on the same cores as HOST__CPUS (a dimos with jeff/feat/host_cpus)
+        const cpus = text.match(/^Environment=HOST__CPUS=(.+)$/m)?.[1]
+        assert(cpus && text.split("\n").includes(`CPUAffinity=${cpus}`), text)
         for (
             const line of [
                 "LimitMEMLOCK=infinity",
@@ -70,7 +73,14 @@ Deno.test("units: the placement flags override the defaults (dimSLAM on GOS: its
     assertStringIncludes(hostUnits("gos", params)["dimos-host.service"], "Environment=HOST__CPUS=0-3,6-7\n")
     assertStringIncludes(hostUnits("aos", params)["dimos-host.service"], "Environment=HOST__FRAGMENT_CPUS=1-3\n")
     const router = hostUnits("nos", params)["dimos-host-router.service"]
-    for (const line of ["Environment=HOST__CPUS=6-7", "Nice=-5", "Environment=ZENOH_RUNTIME=(rx:(worker_threads:2))"]) {
+    for (
+        const line of [
+            "CPUAffinity=6-7",
+            "Environment=HOST__CPUS=6-7",
+            "Nice=-5",
+            "Environment=ZENOH_RUNTIME=(rx:(worker_threads:2))",
+        ]
+    ) {
         assert(router.split("\n").includes(line), line)
     }
     // the rest stays the default
@@ -538,6 +548,117 @@ Deno.test("aos/dimos-host: skipped with nothing staged; installs, enables and st
             "W systemctl restart dimos-host.service",
             "W systemctl disable --now dimos-host.service",
             "W systemctl daemon-reload ",
+        ])
+    } finally {
+        Deno.removeSync(dir, { recursive: true })
+    }
+})
+
+Deno.test("NOS: dimos-host removes the Host units' drop-ins m20tool didn't write (realtime.conf stays) and prints each one", async () => {
+    const dir = Deno.makeTempDirSync({ prefix: "m20nosdrop-" })
+    try {
+        Deno.mkdirSync(`${dir}/bin`)
+        Deno.writeTextFileSync(`${dir}/bin/systemctl`, SYSTEMCTL, { mode: 0o755 })
+        const root = `${dir}/root`
+        const state = `${dir}/state`
+        Deno.mkdirSync(`${root}/var/opt/robot/data/dimos_host/.git`, { recursive: true })
+        Deno.writeTextFileSync(`${root}/var/opt/robot/data/dimos_host/.git/m20tool-revision`, "abc123")
+        Deno.mkdirSync(`${state}/active`, { recursive: true })
+        Deno.writeTextFileSync(`${dir}/log`, "")
+        const env = { PATH: `${dir}/bin:${Deno.env.get("PATH")}`, FAKE_STATE: state, FAKE_LOG: `${dir}/log` }
+        const run = async (mode: Parameters<typeof nosHostShell>[0]) =>
+            (await sh(dir, env, "sh", "-c", nosHostShell(mode, {}, root))).split("\n").filter(Boolean)
+        await run("apply")
+        assertEquals(await run("check"), [])
+        const units = `${root}/etc/systemd/system`
+        Deno.mkdirSync(`${units}/dimos-host-router.service.d`)
+        Deno.mkdirSync(`${units}/dimos-host.service.d`)
+        Deno.writeTextFileSync(
+            `${units}/dimos-host-router.service.d/rx.conf`,
+            "[Service]\nCPUAffinity=\nCPUAffinity=4-7\n",
+        )
+        Deno.writeTextFileSync(`${units}/dimos-host-router.service.d/realtime.conf`, "[Service]\nLimitRTPRIO=99\n")
+        Deno.writeTextFileSync(`${units}/dimos-host.service.d/old.conf`, "[Service]\nNice=5\n")
+        Deno.writeTextFileSync(`${units}/dimos-host.service.d/notes.txt`, "not a drop-in\n")
+        assertEquals(await run("check"), [
+            "todo /etc/systemd/system/dimos-host.service.d/old.conf: a drop-in m20tool didn't write (removed on apply)",
+            "todo /etc/systemd/system/dimos-host-router.service.d/rx.conf: a drop-in m20tool didn't write (removed on apply)",
+        ])
+        // the plan (a dry run) shows the removal
+        assertStringIncludes(nosHostShell("apply", {}), `rm -f "$f"; echo "removed $p"`)
+        Deno.writeTextFileSync(`${dir}/log`, "")
+        const out = await run("apply")
+        assertEquals(out.filter((l) => l.startsWith("removed ")), [
+            "removed /etc/systemd/system/dimos-host.service.d/old.conf",
+            "removed /etc/systemd/system/dimos-host-router.service.d/rx.conf",
+        ])
+        assertEquals(await run("check"), [])
+        assertEquals(
+            [...Deno.readDirSync(`${units}/dimos-host-router.service.d`)].map((e) => e.name),
+            ["realtime.conf"],
+        )
+        assertEquals([...Deno.readDirSync(`${units}/dimos-host.service.d`)].map((e) => e.name), ["notes.txt"])
+        // the running Host restarted to drop them
+        assertEquals(Deno.readTextFileSync(`${dir}/log`).split("\n").filter((l) => l.startsWith("W ")), [
+            "W systemctl daemon-reload ",
+            "W systemctl restart dimos-host-router.service",
+        ])
+    } finally {
+        Deno.removeSync(dir, { recursive: true })
+    }
+})
+
+Deno.test("aos/dimos-host: removes the drop-ins m20tool didn't write (realtime.conf stays), lists them in the check and the apply's output", async () => {
+    const dir = Deno.makeTempDirSync({ prefix: "m20aosdrop-" })
+    try {
+        Deno.mkdirSync(`${dir}/bin`)
+        Deno.writeTextFileSync(`${dir}/bin/systemctl`, SYSTEMCTL, { mode: 0o755 })
+        const aos = makeBoard(dir, "AOS")
+        const env = {
+            PATH: `${dir}/bin:${Deno.env.get("PATH")}`,
+            M20_TEST_ROOT: aos.root,
+            FAKE_STATE: aos.state,
+            FAKE_LOG: aos.log,
+            NO_COLOR: "1",
+        }
+        const step = async (mode: string) => {
+            const out = await new Deno.Command(Deno.execPath(), {
+                args: ["run", "-A", "--unstable-net", MAIN, "board-step", "aos/dimos-host", mode],
+                env,
+                stdin: "null",
+                stdout: "piped",
+                stderr: "piped",
+            }).output()
+            const line = new TextDecoder().decode(out.stdout).split("\n").find((l) => l.startsWith("M20TOOL "))
+            assert(line, new TextDecoder().decode(out.stderr))
+            const result = JSON.parse(line.slice(8))
+            assert(!result.error, result.error)
+            return { ...(result as { todos: string[] }), stderr: new TextDecoder().decode(out.stderr) }
+        }
+        const dest = `${aos.root}/var/opt/robot/data/dimos_host`
+        Deno.mkdirSync(`${dest}/.venv/bin`, { recursive: true })
+        Deno.mkdirSync(`${dest}/.git`)
+        Deno.writeTextFileSync(`${dest}/.venv/bin/dimos`, "")
+        Deno.writeTextFileSync(`${dest}/.git/m20tool-revision`, "abc123")
+        await step("apply")
+        assertEquals((await step("check")).todos, [])
+        const dropins = `${aos.root}/etc/systemd/system/dimos-host.service.d`
+        Deno.mkdirSync(dropins)
+        Deno.writeTextFileSync(`${dropins}/rx.conf`, "[Service]\nCPUAffinity=4-7\n")
+        Deno.writeTextFileSync(`${dropins}/realtime.conf`, "[Service]\nLimitRTPRIO=99\n")
+        assertEquals((await step("check")).todos, [
+            "/etc/systemd/system/dimos-host.service.d/rx.conf: a drop-in m20tool didn't write (removed on apply)",
+        ])
+        Deno.writeTextFileSync(aos.log, "")
+        assertStringIncludes(
+            (await step("apply")).stderr,
+            "dimos-host: removed /etc/systemd/system/dimos-host.service.d/rx.conf",
+        )
+        assertEquals((await step("check")).todos, [])
+        assertEquals([...Deno.readDirSync(dropins)].map((e) => e.name), ["realtime.conf"])
+        assertEquals(Deno.readTextFileSync(aos.log).split("\n").filter((l) => l.startsWith("W ")), [
+            "W systemctl daemon-reload ",
+            "W systemctl restart dimos-host.service",
         ])
     } finally {
         Deno.removeSync(dir, { recursive: true })

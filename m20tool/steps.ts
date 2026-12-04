@@ -26,6 +26,7 @@ import { AOS_IP, BOARD_BIN, BOARD_PASSWORD, GOS_IP, NOS_IP, OLD_CLI, VERSION } f
 import {
     DIMOS_CHECKOUT,
     HOST_DEST,
+    HOST_OWN_DROPIN,
     hostUnits,
     M20_ASSETS,
     STAGED_REVISION,
@@ -2057,6 +2058,20 @@ const gosDimosHostSync: BoardStep = {
         ]),
 }
 
+/** `<unit>.d/*.conf` drop-ins of these units that m20tool didn't write (they override the unit: a hand-made CPUAffinity= put NOS's router on the Airy drivers' core) */
+export function foreignDropins(units: string[]): string[] {
+    return units.flatMap((unit) => {
+        const dir = `${UNIT_DIR}/${unit}.d`
+        try {
+            return [...Deno.readDirSync(at(dir))].map((e) => e.name)
+                .filter((name) => name.endsWith(".conf") && name !== HOST_OWN_DROPIN).sort()
+                .map((name) => `${dir}/${name}`)
+        } catch {
+            return []
+        }
+    })
+}
+
 /** the board's dimos Host units (dimos_host.ts) installed and the Host running the staged revision */
 function dimosHost(board: BoardName): BoardStep {
     const name = board === "GOS" ? "gos" : "aos"
@@ -2067,6 +2082,7 @@ function dimosHost(board: BoardName): BoardStep {
             content: text,
             mode: 0o644,
         }))
+    const units = (p: Params) => Object.keys(hostUnits(name, p))
     const home = (p: Params) => board === "GOS" ? checkoutOf(p) : HOST_DEST
     const staleRevision = () => Promise.resolve(readText(STARTED_REVISION) !== readText(STAGED_REVISION))
     const live = { enable: () => notEnabledNow(unit), stale: staleRevision }
@@ -2087,6 +2103,9 @@ function dimosHost(board: BoardName): BoardStep {
             return {
                 todos: [
                     ...filesDiffer(files(p)),
+                    ...foreignDropins(units(p)).map((path) =>
+                        `${path}: a drop-in m20tool didn't write (removed on apply)`
+                    ),
                     ...(await notEnabled(unit)),
                     ...((await active(unit)) ? [] : [`${unit} not running`]),
                     ...((await staleRevision()) ? [`${unit} started before the staged revision`] : []),
@@ -2096,6 +2115,19 @@ function dimosHost(board: BoardName): BoardStep {
         },
         actions: (p) => [
             ...putAll(files(p)),
+            {
+                kind: "do",
+                text: `remove the drop-ins in ${
+                    units(p).map((u) => `${UNIT_DIR}/${u}.d/`).join(", ")
+                } that m20tool didn't write (all but ${HOST_OWN_DROPIN}; the check lists them)`,
+                run: () => {
+                    const found = foreignDropins(units(p))
+                    removeFiles(found)
+                    for (const path of found) {
+                        console.error(`dimos-host: removed ${path}`)
+                    }
+                },
+            },
             daemonReload(),
             onlyIf(p, "enable", live.enable, "it's already enabled", [sys("systemctl", "enable", unit)]),
             {

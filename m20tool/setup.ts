@@ -729,7 +729,11 @@ function nosHostStep(nos: Board, params: Params): Step {
             ...nosHostShell(apply, params).split("\n").map((l) => `  | ${l}`),
         ],
         apply: async () => {
-            await onNos(nos, nosHostShell(apply, params), true)
+            const out = await onNos(nos, nosHostShell(apply, params), true)
+            // the drop-ins it removed
+            for (const line of (out ?? "").split("\n").filter((l) => l.startsWith("removed "))) {
+                console.log(`    ${line}`)
+            }
         },
     })
     return {
