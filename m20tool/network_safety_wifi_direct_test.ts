@@ -1,5 +1,5 @@
-// network-safety's Wi-Fi Direct rule: a client on the group (a Desktop's count over the LAN, or this board's own P2P-GO
-// stations) counts as someone connected and holds wlan0 as it is; a silent, stale or empty answer counts as nobody.
+// network-safety's Wi-Fi Direct rule: a client on a group (a Desktop's count over the LAN, or the stations of this
+// board's no-dongle group) counts as someone connected and holds wlan0 as it is; a silent, stale or empty answer counts as nobody.
 // The script runs on fake nmcli / iw / tailscale / ap_start against a fake Desktop.
 import { assert } from "@std/assert"
 
@@ -9,10 +9,10 @@ const FAKES: Record<string, string> = {
     ap_start: `#!/bin/sh
 echo myap50G > $NS_STATE/conn; echo "ap_start" >> $NS_STATE/events
 `,
-    // NS_P2P_STATIONS > 0: this board hosts a group (p2p-wlan0-0, P2P-GO) with that many stations
+    // NS_P2P_STATIONS set: the no-dongle group (group.json names p2p0) is up with that many stations
     iw: `#!/bin/bash
-if [ "$*" = "dev" ] && [ -n "$NS_P2P_STATIONS" ]; then printf 'phy#0\\n\\tInterface p2p-wlan0-0\\n\\t\\ttype P2P-GO\\n\\tInterface wlan0\\n\\t\\ttype managed\\n'; fi
-if [ "$*" = "dev p2p-wlan0-0 station dump" ]; then for ((i = 1; i <= NS_P2P_STATIONS; i++)); do echo "Station 02:00:00:00:00:0$i (on p2p-wlan0-0)"; done; fi
+if [ "$*" = "dev p2p0 info" ] && [ -n "$NS_P2P_STATIONS" ]; then printf 'Interface p2p0\\n\\ttype P2P-GO\\n'; fi
+if [ "$*" = "dev p2p0 station dump" ]; then for ((i = 1; i <= NS_P2P_STATIONS; i++)); do echo "Station 02:00:00:00:00:0$i (on p2p0)"; done; fi
 exit 0
 `,
     nmcli: `#!/bin/bash
@@ -58,6 +58,12 @@ async function runSafety(options: {
         if (options.connectedTo) {
             Deno.writeTextFileSync(`${dir}/state/conn`, `${options.connectedTo}\n`)
         }
+        if (options.env?.NS_P2P_STATIONS) {
+            Deno.writeTextFileSync(
+                `${dir}/group.json`,
+                JSON.stringify({ ssid: "DIRECT-ab-m20-aos", interface: "p2p0" }),
+            )
+        }
         for (const [name, text] of Object.entries(FAKES)) {
             Deno.writeTextFileSync(`${dir}/bin/${name}`, text, { mode: 0o755 })
         }
@@ -73,6 +79,7 @@ async function runSafety(options: {
                 pollSeconds: 0.1,
                 countedInterfaces: ["m20test0"],
                 wifiDirectUrls: [],
+                groupStateFile: `${dir}/group.json`,
                 wifiDirectPollSeconds: 0.1,
                 wifiDirectTimeoutSeconds: 1,
                 wifiDirectGraceSeconds: 0.5,
@@ -227,7 +234,7 @@ Deno.test("network-safety: a client seen within the grace still counts while the
     }
 })
 
-Deno.test("network-safety: stations on this board's own P2P-GO group count (the no-dongle variant), none don't", async () => {
+Deno.test("network-safety: phones on the no-dongle group (this board's own) are Wi-Fi Direct clients too, an empty group isn't", async () => {
     const held = await runSafety({
         savedMode: "ap",
         connectedTo: "myap50G",
@@ -237,7 +244,7 @@ Deno.test("network-safety: stations on this board's own P2P-GO group count (the 
         until: (text) => text.includes("waiting again"),
     })
     assert(held.text.includes("someone connected: in use (Wi-Fi Direct client), waiting again"), held.text)
-    assert(held.text.includes('"from":"p2p-wlan0-0"'), held.text)
+    assert(held.text.includes('"wifiDirect":1'), held.text)
     const none = await runSafety({
         savedMode: "ap",
         connectedTo: "myap50G",

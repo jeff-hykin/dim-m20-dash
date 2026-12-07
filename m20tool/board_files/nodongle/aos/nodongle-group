@@ -1,0 +1,297 @@
+#!/bin/bash
+# nodongle-group (AOS, root): the phone's Wi-Fi Direct group on AOS's own radio instead of GOS's RTL8851BU dongle
+# (../README.md). A wpa_supplicant of its own on p2p0 (the Realtek driver's second interface; NetworkManager's
+# wpa_supplicant keeps wlan0) hosts a persistent P2P group DIRECT-xy-m20-aos on wlan0's channel, dnsmasq answers DHCP
+# on p2p0 only, and AOS forwards the phone to GOS's 192.168.49.1 (proxy ARP + a /32 route over the wired LAN).
+#   nodongle-group run [--dry-run]       the service loop (nodongle-group.service); --dry-run: one pass, changes nothing
+#   nodongle-group cleanup [--dry-run]   undo all of it (the unit's ExecStopPost); safe to run any time
+#   nodongle-group status                what's up now (any user)
+set -u
+D=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+source "$D/../nodongle.conf"
+DRY=0
+for arg in "$@"; do [ "$arg" = --dry-run ] && DRY=1; done
+WPA_DIR=$RUN_DIR/wpa
+STATE=$RUN_DIR/group.json
+LEASES=/var/lib/misc/dnsmasq.nodongle.leases
+TAG=nodongle
+
+log() { echo "nodongle-group: $*"; }
+change() { if [ $DRY = 1 ]; then echo "WOULD run: $*"; else "$@"; fi }
+wpa() { wpa_cli -p "$WPA_DIR" -i "$GROUP_IF" "$@"; }
+
+# ---------------------------------------------------------------------------- the radio
+
+phy() { iw dev wlan0 info 2>/dev/null | awk '/wiphy/ {print "phy" $2}'; }
+# wlan0's frequency while it is on a network, else nothing
+wlan_freq() { iw dev wlan0 link 2>/dev/null | awk '/freq:/ {print int($2)}'; }
+group_up() { iw dev "$GROUP_IF" info 2>/dev/null | grep -q 'type P2P-GO'; }
+group_freq() { iw dev "$GROUP_IF" info 2>/dev/null | sed -n 's/.*channel [0-9]* (\([0-9]*\) MHz).*/\1/p'; }
+stations() { iw dev "$GROUP_IF" station dump 2>/dev/null | grep -c '^Station'; }
+# Whether a GO may start on this frequency: wpa_supplicant refuses radar (DFS), no-IR and disabled channels
+freq_ok() {
+    iw phy "$(phy)" channels 2>/dev/null | awk -v f="$1" '
+        /^[ \t]*\* [0-9]+ MHz/ { here = ($2 == f); if (here) { found = 1; bad = /disabled/ } next }
+        here && /Radar detection|No IR/ { bad = 1 }
+        END { exit !(found && !bad) }'
+}
+
+# ---------------------------------------------------------------------------- the group's name and passphrase
+
+LETTERS=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
+ssid() {
+    local hash
+    hash=$(cat "/sys/class/net/$GROUP_IF/address" | tr -d '\n' | sha256sum)
+    echo "DIRECT-${LETTERS:$((16#${hash:0:2} % 62)):1}${LETTERS:$((16#${hash:2:2} % 62)):1}-$GROUP_NAME"
+}
+# made once, kept in the staging folder (root only), so a phone that joined once joins again
+passphrase() {
+    local file=$STAGE/passphrase
+    if [ ! -s "$file" ]; then
+        if [ $DRY = 1 ]; then echo "(new passphrase)"; return; fi
+        (umask 077; head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-16 > "$file")
+    fi
+    cat "$file"
+}
+
+# ---------------------------------------------------------------------------- forwarding to GOS
+
+# [chain, rule]: the phone <-> GOS's 192.168.49.1 both ways (docker's FORWARD policy is DROP, so DOCKER-USER too, as
+# office-nat does), and the vendor's DDS kept off the group (it flooded the office Wi-Fi once: office-nat)
+RULES=()
+for chain in FORWARD DOCKER-USER; do
+    RULES+=("$chain|-i $GROUP_IF -o $AOS_LAN_IF -s $GROUP_SUBNET_PREFIX.0/24 -d $GOS_GROUP_IP -j ACCEPT")
+    RULES+=("$chain|-i $AOS_LAN_IF -o $GROUP_IF -s $GOS_GROUP_IP -d $GROUP_SUBNET_PREFIX.0/24 -j ACCEPT")
+done
+RULES+=("INPUT|-i $GROUP_IF -p udp --dport 7400:7700 -j DROP" "OUTPUT|-o $GROUP_IF -p udp --dport 7400:7700 -j DROP")
+RULES+=("FORWARD|-o $GROUP_IF -p udp --dport 7400:7700 -j DROP")
+
+forwarding_up() {
+    change sysctl -qw net.ipv4.ip_forward=1
+    # answer ARP for GOS's 192.168.49.1 on the group at once (the kernel otherwise delays proxy replies up to 0.8 s)
+    change sysctl -qw "net.ipv4.neigh.$GROUP_IF.proxy_delay=0"
+    ip route show "$GOS_GROUP_IP/32" | grep -q "via $GOS dev $AOS_LAN_IF" || change ip route replace "$GOS_GROUP_IP/32" via "$GOS" dev "$AOS_LAN_IF"
+    ip neigh show proxy dev "$GROUP_IF" 2>/dev/null | grep -q "^$GOS_GROUP_IP " || change ip neigh add proxy "$GOS_GROUP_IP" dev "$GROUP_IF"
+    local entry chain rule
+    for entry in "${RULES[@]}"; do
+        chain=${entry%%|*}
+        rule=${entry#*|}
+        # shellcheck disable=SC2086
+        iptables -C "$chain" $rule -m comment --comment $TAG 2> /dev/null || change iptables -I "$chain" $rule -m comment --comment $TAG
+    done
+}
+
+forwarding_down() {
+    local chain line
+    for chain in FORWARD DOCKER-USER INPUT OUTPUT; do
+        iptables -S "$chain" 2> /dev/null | grep -- "--comment $TAG" | while read -r line; do
+            # shellcheck disable=SC2086
+            change iptables ${line/-A /-D }
+        done
+    done
+    ip neigh show proxy dev "$GROUP_IF" 2>/dev/null | grep -q "^$GOS_GROUP_IP " && change ip neigh del proxy "$GOS_GROUP_IP" dev "$GROUP_IF"
+    ip route show "$GOS_GROUP_IP/32" | grep -q . && change ip route del "$GOS_GROUP_IP/32"
+    # ip_forward stays 1: office-nat needs it
+}
+
+# ---------------------------------------------------------------------------- the state file
+
+write_state() {
+    local freq=$1 json
+    json=$(printf '{"ssid": "%s", "passphrase": "%s", "freq": %s, "ip": "%s", "go_ip": "%s", "interface": "%s", "port": %s, "stations": %s, "updated_ms": %s}\n' \
+        "$SSID" "$PASSPHRASE" "$freq" "$GOS_GROUP_IP" "$GO_IP" "$GROUP_IF" "$DESKTOP_PORT" "$(stations)" "$(date +%s%3N)")
+    if [ $DRY = 1 ]; then echo "WOULD write $STATE: ${json/$PASSPHRASE/********}"; return; fi
+    printf '%s' "$json" > "$STATE.tmp" && chown root:user "$STATE.tmp" && chmod 640 "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"
+}
+
+# ---------------------------------------------------------------------------- the group
+
+SUPPLICANT_PID=
+DNSMASQ_PID=
+
+supplicant_start() {
+    change mkdir -p "$WPA_DIR"
+    local conf=$RUN_DIR/p2p.conf
+    # no country= (it would change the regulatory domain for wlan0 too); no -u (off D-Bus, so NetworkManager, which
+    # removes P2P groups it didn't start, never hears of this one)
+    if [ $DRY = 1 ]; then
+        echo "WOULD write $conf (ssid \"$SSID\", persistent GO network 0, p2p_no_group_iface=1)"
+        echo "WOULD run: wpa_supplicant -i $GROUP_IF -D nl80211 -c $conf"
+        return
+    fi
+    (umask 077; cat > "$conf" << EOF
+ctrl_interface=$WPA_DIR
+update_config=0
+device_name=$GROUP_NAME
+device_type=1-0050F204-1
+p2p_go_intent=15
+# the group runs on $GROUP_IF itself: the driver can't add interfaces, and wlan0 must stay NetworkManager's
+p2p_no_group_iface=1
+persistent_reconnect=1
+network={
+    ssid="$SSID"
+    psk="$PASSPHRASE"
+    mode=3
+    disabled=2
+    proto=RSN
+    key_mgmt=WPA-PSK
+    pairwise=CCMP
+}
+EOF
+)
+    wpa_supplicant -i "$GROUP_IF" -D nl80211 -c "$conf" &
+    SUPPLICANT_PID=$!
+    for _ in $(seq 1 20); do
+        wpa ping 2> /dev/null | grep -q PONG && return 0
+        sleep 0.5
+    done
+    log "wpa_supplicant on $GROUP_IF did not answer"
+    return 1
+}
+
+group_start() {
+    local freq=$1 extra=""
+    # wider channels on 5 GHz, as wlan0 has them; 2.4 GHz stays 20 MHz
+    [ "$freq" -gt 5000 ] && extra=" ht40 vht"
+    log "starting $SSID on $freq MHz"
+    if [ $DRY = 1 ]; then
+        echo "WOULD run: wpa_cli -i $GROUP_IF p2p_group_add persistent=0 freq=$freq$extra"
+        echo "WOULD run: ip addr replace $GO_IP/24 dev $GROUP_IF; ip link set $GROUP_IF up"
+        return 0
+    fi
+    # shellcheck disable=SC2086
+    wpa p2p_group_add persistent=0 freq="$freq"$extra | grep -q OK || { log "p2p_group_add refused"; return 1; }
+    for _ in $(seq 1 30); do
+        group_up && break
+        sleep 1
+    done
+    group_up || { log "no group on $GROUP_IF after 30 s"; return 1; }
+    ip addr replace "$GO_IP/24" dev "$GROUP_IF"
+    ip link set "$GROUP_IF" up
+    log "up: $SSID on $(group_freq) MHz, $GO_IP/24 on $GROUP_IF"
+}
+
+group_stop() {
+    group_up || return 0
+    log "removing the group"
+    change wpa_cli -p "$WPA_DIR" -i "$GROUP_IF" p2p_group_remove "$GROUP_IF" > /dev/null
+    for _ in $(seq 1 10); do group_up || break; sleep 0.5; done
+}
+
+dhcp_start() {
+    # p2p0 only (bind-interfaces), no DNS (port 0), no router or DNS options: the phone keeps its own internet and
+    # Android only routes the group's /24 over it anyway. The lease file is where Ubuntu's dnsmasq AppArmor profile
+    # allows one.
+    local args=(--keep-in-foreground --conf-file=/dev/null --port=0 --interface="$GROUP_IF" --bind-interfaces
+        --except-interface=lo --dhcp-range="$DHCP_FIRST,$DHCP_LAST,255.255.255.0,1h" --dhcp-option=3 --dhcp-option=6
+        --dhcp-authoritative --dhcp-leasefile="$LEASES" --pid-file=)
+    if [ $DRY = 1 ]; then echo "WOULD run: dnsmasq ${args[*]}"; return; fi
+    dnsmasq "${args[@]}" &
+    DNSMASQ_PID=$!
+}
+
+# ---------------------------------------------------------------------------- commands
+
+cleanup() {
+    group_stop
+    for pid in $DNSMASQ_PID $SUPPLICANT_PID; do kill "$pid" 2> /dev/null; done
+    # what a run that died left behind (the unit's KillMode=mixed kills them too)
+    local pattern
+    for pattern in "^dnsmasq .*--dhcp-leasefile=$LEASES" "^wpa_supplicant -i $GROUP_IF "; do
+        pgrep -f "$pattern" > /dev/null && change pkill -f "$pattern"
+    done
+    forwarding_down
+    ip -4 addr show dev "$GROUP_IF" 2>/dev/null | grep -q "$GO_IP/" && change ip addr del "$GO_IP/24" dev "$GROUP_IF"
+    [ -e "$STATE" ] && change rm -f "$STATE"
+    [ -e "$WPA_DIR" ] || [ -e "$RUN_DIR/p2p.conf" ] && change rm -rf "$WPA_DIR" "$RUN_DIR/p2p.conf"
+    ip link show "$GROUP_IF" 2>/dev/null | grep -q '<[^>]*,UP' && change ip link set "$GROUP_IF" down
+    log "cleaned up"
+}
+
+# Which frequency the group should be on now, or nothing (can't host). Echoes a reason on fd 3 when there is none.
+desired_freq() {
+    local wf
+    wf=$(wlan_freq)
+    if [ -n "$wf" ]; then
+        if freq_ok "$wf"; then echo "$wf"; else echo "wlan0 is on $wf MHz, a radar (DFS) or no-IR channel a group can't share (PIN_OFFICE_BAND)" >&3; fi
+    elif group_up; then
+        # wlan0 between networks (network-safety searching): stay where we are
+        group_freq
+    else
+        echo "$FALLBACK_FREQ"
+    fi
+}
+
+run() {
+    [ "$(id -u)" = 0 ] || [ $DRY = 1 ] || { log "run needs root"; exit 1; }
+    [ -e "/sys/class/net/$GROUP_IF" ] || { log "no $GROUP_IF (the Realtek driver's second interface)"; exit 1; }
+    SSID=$(ssid)
+    PASSPHRASE=$(passphrase)
+    change mkdir -p "$RUN_DIR"
+    # GOS's nodongle-gos drops Desktop's device info here (as user, over ssh) for nodongle-ble
+    change install -d -m 755 -o user -g user "$RUN_DIR/gos"
+    [ $DRY = 1 ] || chmod 755 "$RUN_DIR"
+    if [ $DRY = 1 ]; then
+        echo "wlan0: $(wlan_freq || true) MHz; group on $GROUP_IF: $(group_up && echo "up, $(group_freq) MHz" || echo down)"
+        supplicant_start
+        local freq reason
+        reason=$( { desired_freq > /dev/null; } 3>&1 )
+        [ -n "$reason" ] && echo "no group now: $reason"
+        freq=$(desired_freq 3> /dev/null)
+        [ -n "$freq" ] && group_start "$freq"
+        dhcp_start
+        forwarding_up
+        write_state "${freq:-0}"
+        return 0
+    fi
+    trap 'cleanup; exit 0' TERM INT
+    supplicant_start || { cleanup; exit 1; }
+    forwarding_up
+    local failures=0 said="" reason freq current tick=0
+    while true; do
+        kill -0 "$SUPPLICANT_PID" 2> /dev/null || { log "wpa_supplicant exited"; cleanup; exit 1; }
+        reason=$( { desired_freq > /dev/null; } 3>&1 )
+        freq=$(desired_freq 3> /dev/null)
+        current=$(group_up && group_freq)
+        if [ -z "$freq" ]; then
+            [ "$said" != "$reason" ] && log "no group: $reason" && said=$reason
+            [ -n "$current" ] && group_stop
+        elif [ "$current" != "$freq" ]; then
+            said=""
+            [ -n "$current" ] && log "wlan0 moved to $freq MHz (group on $current): re-forming the group there" && group_stop
+            if group_start "$freq"; then
+                failures=0
+            else
+                failures=$((failures + 1))
+                group_stop
+                # a channel that keeps refusing: back off (up to a minute) rather than hammer the driver
+                sleep $((failures < 12 ? failures * 5 : 60)) & wait $!
+            fi
+        fi
+        if group_up; then
+            kill -0 "$DNSMASQ_PID" 2> /dev/null || dhcp_start
+            write_state "$(group_freq)"
+        else
+            [ -e "$STATE" ] && rm -f "$STATE"
+        fi
+        # routes and rules again every ~30 s (a docker restart rewrites FORWARD)
+        tick=$(((tick + 1) % 10))
+        [ $tick = 0 ] && forwarding_up
+        sleep 3 & wait $!
+    done
+}
+
+status() {
+    echo "wlan0: $(iw dev wlan0 link 2>/dev/null | awk '/SSID|freq/ {printf "%s ", $0}')"
+    if group_up; then echo "group: up on $GROUP_IF, $(group_freq) MHz, $(stations) station(s)"; else echo "group: down"; fi
+    [ -r "$STATE" ] && sed 's/"passphrase": "[^"]*"/"passphrase": "********"/' "$STATE" && echo
+    ip route show "$GOS_GROUP_IP/32"
+    ip neigh show proxy dev "$GROUP_IF" 2>/dev/null
+}
+
+case "${1:-}" in
+    run) run ;;
+    cleanup) cleanup ;;
+    status) status ;;
+    *) sed -n '2,9p' "$0"; exit 2 ;;
+esac
