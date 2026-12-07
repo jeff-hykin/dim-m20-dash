@@ -43,6 +43,7 @@ detach() {
     [ -n "${NODONGLE_DETACHED:-}" ] && return 0
     local out=$LOG_DIR/last_run.out
     : > "$out"
+    rm -f "$LOG_DIR/last_run.status"
     NODONGLE_DETACHED=1 setsid nohup "$0" "$@" > "$out" 2>&1 < /dev/null &
     local pid=$!
     echo "running detached (pid $pid; output $out, log $LOG)"

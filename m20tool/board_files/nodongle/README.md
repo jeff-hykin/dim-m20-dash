@@ -128,6 +128,11 @@ If anything is wedged: `nodongle_off.sh` again (idempotent), or reboot GOS and A
   not. Office traffic through AOS (GOS's internet) and the phone's media share the airtime.
 - **Roaming re-forms the group** (seconds of drop) whenever `wlan0`'s channel changes; network-safety's scans
   (Discovery) take the radio off-channel too, stuttering the group while it searches.
+- **The band pin's rejoin** can look like a lost link to network-safety, which may then run a Discovery (a scan, then
+  the strongest saved network: `office-wifi`, now on 2.4 GHz).
+- **The driver's concurrency policy is unknown.** When `wlan0` joins a network on another channel while the group is up,
+  Realtek drivers usually move the group to the client's channel (nodongle-group then sees it there, or re-forms it);
+  if this one refused the join instead, network-safety's Wi-Fi searches would fail while the group is up.
 - **The hotspot (network-safety's way back in) and the group are exclusive.** With the updated tool, the group *is* the
   way in while it's up; with today's tool, AOS's fallback hotspot can't come up while the group runs (see above).
 - **Untested driver paths.** The RTL8821CU's P2P GO on `p2p0` beside a `wlan0` STA, through a separate wpa_supplicant,
