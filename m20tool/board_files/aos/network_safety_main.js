@@ -42,6 +42,19 @@ const defaults = {
     pollSeconds: 5,
     // a hotspot that fails this many starts in a row is broken: try Wi-Fi instead of retrying forever
     apAttemptsBeforeWifi: 3,
+    // Wi-Fi Direct clients count as someone connected (they drive the robot) and, while one is on, wlan0 is held as it
+    // is (no search, join or hotspot switch). Asked over the wired LAN: each Desktop's client counts (an M20's GOS
+    // hosts the group on its USB dongle); empty asks no one
+    wifiDirectUrls: ["http://10.21.31.104:5555/gateways/desktop/net/wifi_direct/clients"],
+    // also count the clients of this board's own Wi-Fi Direct groups (a P2P-GO interface's iw station dump)
+    wifiDirectLocalGroups: true,
+    // the asking runs beside the loop and never holds it up: how often, and how long one ask may take
+    wifiDirectPollSeconds: 5,
+    wifiDirectTimeoutSeconds: 2,
+    // a client seen this recently still counts while asks fail (GOS busy or rebooting); after that, nobody
+    wifiDirectGraceSeconds: 20,
+    // a station list its host stopped updating this long ago counts as no stations
+    wifiDirectStaleSeconds: 10,
 }
 
 // ---------------------------------------------------------------------------- helpers
@@ -103,6 +116,10 @@ function readConfig() {
             }
             if (!modes.includes(config.savedMode)) {
                 config.savedMode = "ap"
+            }
+            if (!Array.isArray(config.wifiDirectUrls) || !config.wifiDirectUrls.every((url) => typeof url == "string")) {
+                log("config: wifiDirectUrls is not a list of URLs, asking no one")
+                config.wifiDirectUrls = []
             }
             return config
         }
@@ -222,7 +239,101 @@ async function connectionsNow(config) {
     const inbound = rows
         .filter((row) => row.state == "01" && listening.has(row.localPort) && counted.has(row.local))
         .map((row) => row.peer)
-    return noteInput("connections", { stations, inbound: [...new Set(inbound)] })
+    return noteInput("connections", { stations, inbound: [...new Set(inbound)], wifiDirect: wifiDirectClients(config).clients })
+}
+
+// ---------------------------------------------------------------------------- Wi-Fi Direct clients
+
+/** The last asks' answer: clients, where from, and when a client was last seen (successful asks of nobody reset it). */
+const wifiDirect = { clients: 0, from: "", seenAt: -Infinity }
+
+/** The clients one Desktop reports: stations (unless stale) or TCP sessions, whichever is more; null = no answer. */
+async function askDesktop(config, url) {
+    try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(config.wifiDirectTimeoutSeconds * 1000) })
+        if (!response.ok) {
+            await response.body?.cancel()
+            return null
+        }
+        const answer = await response.json()
+        const age = (Number(answer.now_ms) - Number(answer.updated_ms)) / 1000
+        // a station list with a time on it must be fresh; one without (iw, asked just now) is
+        const fresh = !(answer.updated_ms > 0) || !(age > config.wifiDirectStaleSeconds)
+        const stations = fresh && Number.isFinite(answer.stations) ? answer.stations : 0
+        const sessions = Number.isFinite(answer.sessions) ? answer.sessions : 0
+        return Math.max(stations, sessions)
+    } catch {
+        return null
+    }
+}
+
+/** This board's own Wi-Fi Direct groups (`iw dev`'s P2P-GO interfaces) and their stations; a P2P client's isn't one. */
+async function localGroupClients(config) {
+    const groups = []
+    let name = null
+    for (const line of (await run(["iw", "dev"], { timeoutSeconds: config.wifiDirectTimeoutSeconds })).out.split("\n")) {
+        const words = line.trim().split(/\s+/)
+        if (words[0] == "Interface") {
+            name = words[1]
+        } else if (words[0] == "type" && words[1] == "P2P-GO" && name) {
+            groups.push(name)
+        }
+    }
+    let clients = 0
+    for (const group of groups) {
+        clients += (await run(["iw", "dev", group, "station", "dump"], { timeoutSeconds: config.wifiDirectTimeoutSeconds })).out
+            .split("\n").filter((line) => line.startsWith("Station")).length
+    }
+    return { groups, clients }
+}
+
+/** One round of asks: every Desktop, then this board's groups. */
+async function askWifiDirect(config) {
+    let clients = 0
+    let answered = false
+    const from = []
+    for (const url of config.wifiDirectUrls) {
+        const count = await askDesktop(config, url)
+        answered ||= count != null
+        if (count > 0) {
+            clients += count
+            from.push(new URL(url).host)
+        }
+    }
+    if (config.wifiDirectLocalGroups) {
+        const local = await localGroupClients(config)
+        answered ||= local.groups.length > 0
+        if (local.clients > 0) {
+            clients += local.clients
+            from.push(local.groups.join("+"))
+        }
+    }
+    return { clients, answered, from: from.join(", ") }
+}
+
+/** Keeps `wifiDirect` current beside the loop, so a slow or silent GOS never holds the loop up; `asked` after round 1. */
+async function pollWifiDirect(config, asked) {
+    while (true) {
+        try {
+            const answer = await askWifiDirect(config)
+            if (answer.clients > 0) {
+                Object.assign(wifiDirect, { clients: answer.clients, from: answer.from, seenAt: nowS() })
+            } else if (answer.answered) {
+                // someone answered "nobody": no grace
+                Object.assign(wifiDirect, { clients: 0, from: "", seenAt: -Infinity })
+            }
+        } catch (error) {
+            log(`Wi-Fi Direct ask failed: ${error?.message ?? error}`)
+        }
+        asked()
+        await sleep(config.wifiDirectPollSeconds)
+    }
+}
+
+/** Wi-Fi Direct clients now: the last ones seen, within the grace; errs towards "nobody". */
+function wifiDirectClients(config) {
+    const clients = nowS() - wifiDirect.seenAt <= config.wifiDirectGraceSeconds ? wifiDirect.clients : 0
+    return noteInput("wifiDirect", { clients, from: clients > 0 ? wifiDirect.from : "" })
 }
 
 async function online(config) {
@@ -413,6 +524,20 @@ async function serve(config) {
     }
     log(`start: saved mode ${config.savedMode}`)
 
+    // while a Wi-Fi Direct client drives, wlan0 is held as it is; the Discovery clock starts over once they leave
+    let holding = false
+    const held = () => {
+        const clients = wifiDirectClients(config).clients
+        if ((clients > 0) != holding) {
+            holding = clients > 0
+            log(holding ? "in use (Wi-Fi Direct client): holding wlan0 as it is" : "Wi-Fi Direct client gone: resuming")
+        }
+        if (holding) {
+            discoveryEnds = nowS() + config.discoveryMinutes * 60
+        }
+        return holding
+    }
+
     let loggedState = null
     while (true) {
         await watchdogPing()
@@ -435,8 +560,13 @@ async function serve(config) {
                     apFailed("went down")
                 } else if (nowS() - apSince >= config.apCheckMinutes * 60) {
                     const who = await connectionsNow(config)
-                    if (who.stations > 0 || who.inbound.length > 0) {
-                        log(`someone connected (${who.stations} stations, inbound ${who.inbound.join(", ") || "none"}), waiting again`)
+                    if (who.stations > 0 || who.inbound.length > 0 || who.wifiDirect > 0) {
+                        const why = [
+                            ...(who.stations > 0 ? [`${who.stations} stations`] : []),
+                            ...(who.inbound.length > 0 ? [`inbound ${who.inbound.join(", ")}`] : []),
+                            ...(who.wifiDirect > 0 ? ["Wi-Fi Direct client"] : []),
+                        ]
+                        log(`someone connected: in use (${why.join(", ")}), waiting again`)
                         apSince = nowS()
                         apFailures = 0
                     } else {
@@ -447,6 +577,11 @@ async function serve(config) {
                     }
                 }
             } else if (state == "Discovery") {
+                if (held()) {
+                    // nothing changes under a driver: no hotspot down, no scan, no join
+                    await sleep(config.pollSeconds)
+                    continue
+                }
                 if (await inAp(config)) {
                     await change(["nmcli", "connection", "down", config.apConnection])
                 }
@@ -477,8 +612,9 @@ async function serve(config) {
                     }
                 }
                 if (!trouble && kind == "wifiNoInternet") {
-                    // client mode: iw lists the access point as a station, so only inbound sessions count
-                    if ((await connectionsNow(config)).inbound.length > 0) {
+                    // client mode: iw lists the access point as a station, so only inbound sessions (and Wi-Fi Direct) count
+                    const who = await connectionsNow(config)
+                    if (who.inbound.length > 0 || who.wifiDirect > 0) {
                         lastUsed = nowS()
                     } else if (nowS() - lastUsed >= config.noInternetIdleMinutes * 60) {
                         log(`nobody connected for ${config.noInternetIdleMinutes} min`)
@@ -497,7 +633,9 @@ async function serve(config) {
                     state = "Hard"
                 }
             } else if (state == "Bumps") {
-                if (nowS() >= discoveryEnds) {
+                if (held()) {
+                    // no rejoin under a driver either (NetworkManager may bring the link back on its own)
+                } else if (nowS() >= discoveryEnds) {
                     // Soft still burns its Discovery's clock: out of time means the next mode down
                     log(`${network.ssid}: ${config.discoveryMinutes} min Discovery used up, no rejoin`)
                     enterDiscovery(kind, { fresh: false })
@@ -520,6 +658,7 @@ async function serve(config) {
 async function dryRun(config) {
     log(`config (${configPath}):`, JSON.stringify(config))
     log("wlan0:", JSON.stringify(await wlanState(config)), "inAp", await inAp(config), "inClient", await inClient(config))
+    log("Wi-Fi Direct:", JSON.stringify(await askWifiDirect(config)))
     log("connections:", JSON.stringify(await connectionsNow(config)))
     log("online:", await online(config))
     // only lists what is visible; a rescan while hosting the hotspot is harmless
@@ -537,6 +676,11 @@ if (command == "run") {
     if (!writeConfig(config)) {
         log("continuing without a writable config")
     }
+    // the first decision waits for the first ask round, but never longer than its asks may take (Desktops, then iw)
+    let asked
+    const firstAsk = new Promise((resolve) => (asked = resolve))
+    pollWifiDirect(config, asked)
+    await Promise.race([firstAsk, sleep(config.wifiDirectTimeoutSeconds * (config.wifiDirectUrls.length + 2))])
     await serve(config)
 } else if (command == "dry-run") {
     await dryRun(config)

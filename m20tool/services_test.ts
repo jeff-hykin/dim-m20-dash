@@ -286,6 +286,8 @@ async function networkSafetyStates(
                 pollSeconds: 0.2,
                 // this computer's own sessions (ssh over Tailscale, ...) must not count as "someone connected"
                 countedInterfaces: ["m20test0"],
+                // no Desktop to ask for Wi-Fi Direct clients here
+                wifiDirectUrls: [],
             }),
         )
         // the old script reads config.json beside itself; a copy (root check off: these runs aren't root) goes there

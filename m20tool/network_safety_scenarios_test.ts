@@ -117,6 +117,8 @@ async function play(command: string[], scenario: Scenario) {
                 onlineCheckSeconds: 1,
                 pollSeconds: 0.1,
                 countedInterfaces: ["m20test0"],
+                // no Desktop to ask for Wi-Fi Direct clients here
+                wifiDirectUrls: [],
             }),
         )
         const child = new Deno.Command(command[0], {
