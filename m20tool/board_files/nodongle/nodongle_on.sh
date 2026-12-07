@@ -11,7 +11,7 @@ here=$(cat "$STAGE/STAGED" 2> /dev/null)
 there=$(look AOS "cat $STAGE/STAGED 2>/dev/null")
 [ -n "$here" ] && [ "$here" = "$there" ] || { log "GOS and AOS have different staged files (GOS: ${here:-none}, AOS: ${there:-none}): run stage.sh first"; finish 1; }
 look AOS "[ -e /sys/class/net/$GROUP_IF ]" || { log "AOS has no $GROUP_IF (the Realtek driver's second interface): abort"; finish 1; }
-if look AOS "grep -q groupStateFile /usr/local/libexec/m20-network-safety" root; then
+if look AOS "grep -qs groupStateFile /usr/local/libexec/m20-network-safety /home/user/readme/network_safety/main.js" root; then
     log "network-safety on AOS knows the group: it counts group clients as in use and won't start its hotspot over it"
 else
     log "WARNING: network-safety on AOS predates the group (README.md, network-safety). Until it's updated: if AOS loses"

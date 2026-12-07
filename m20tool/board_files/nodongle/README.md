@@ -81,7 +81,8 @@ today's behaviour):
   on it: on to Wi-Fi Discovery, no hotspot).
 
 It reaches the dog only through `m20tool setup` (new compiled tool + unit; setup never restarts a running
-network-safety, so the new one takes over at its next restart). Until then `nodongle_on.sh` warns: with the old tool, if
+network-safety, so the new one takes over at its next restart). AOS runs an older copy today (12-07: the Nov 4 Deno
+`~/readme/network_safety/main.js`, not the compiled tool). Until then `nodongle_on.sh` warns: with the old tool, if
 AOS loses Wi-Fi, its hotspot fails to start while the group holds the AP slot (3 tries, then back to searching), and
 phones on the group don't count as in use. With the hotspot itself up (AP mode), the group can't start; `nodongle-group`
 keeps retrying (backing off) and comes up once network-safety joins a network again.

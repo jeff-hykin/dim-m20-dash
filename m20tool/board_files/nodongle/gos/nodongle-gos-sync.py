@@ -144,7 +144,7 @@ def one_pass(memory):
     # again every ~30 s too: AOS's /run is new after its group service restarts
     if info and reached and (info != memory.get("device") or time.time() - memory.get("pushed", 0) > 30):
         if push_device(info):
-            if info != memory.get("device"):
+            if info != memory.get("device") and not DRY:
                 log(f"device info to AOS: {info.get('name')} ({info.get('machine_id')})")
             memory["device"], memory["pushed"] = info, time.time()
     elif not info and memory.get("device", 1) is not None:
