@@ -1,0 +1,14 @@
+# No-dongle phone link (/var/opt/robot/data/nodongle/README.md): written by nodongle_on.sh, never enabled (a reboot is
+# back to the dongle); nodongle_off.sh stops and removes it.
+[Unit]
+Description=No-dongle phone link, GOS's side: 192.168.49.1 on nodongle0, Desktop's Wi-Fi Direct state from the AOS group
+After=network-online.target
+# one owner of 192.168.49.1 at a time: starting either one stops the other
+Conflicts=rtl8851bu-go.service
+
+[Service]
+ExecStartPre=/var/opt/robot/data/nodongle/gos/nodongle-gos up
+ExecStart=/usr/bin/python3 /var/opt/robot/data/nodongle/gos/nodongle-gos-sync.py
+ExecStopPost=/var/opt/robot/data/nodongle/gos/nodongle-gos down
+Restart=always
+RestartSec=5

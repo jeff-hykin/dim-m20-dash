@@ -42,6 +42,9 @@ const defaults = {
     pollSeconds: 5,
     // a hotspot that fails this many starts in a row is broken: try Wi-Fi instead of retrying forever
     apAttemptsBeforeWifi: 3,
+    // the no-dongle phone link's Wi-Fi Direct group on this radio (m20tool/board_files/nodongle), while it runs: its
+    // clients count as in use, and while its group owner holds the radio's one AP slot it is the way in (no hotspot)
+    groupStateFile: "/run/nodongle/group.json",
 }
 
 // ---------------------------------------------------------------------------- helpers
@@ -156,11 +159,32 @@ async function inClient(config) {
     return state.connected && state.connection != "" && state.connection != config.apConnection
 }
 
-/** The local addresses that belong to the counted interfaces (the hotspot and Tailscale). */
-function countedAddresses(config) {
+/**
+ * The no-dongle Wi-Fi Direct group (groupStateFile names its interface): up = its interface is a P2P group owner.
+ * This tool never changes it; nodongle-group re-forms it on wlan0's channel by itself.
+ */
+async function groupNow(config) {
+    let iface = ""
+    try {
+        iface = JSON.parse(Deno.readTextFileSync(config.groupStateFile)).interface ?? ""
+    } catch {
+        // no file: no group
+    }
+    if (!iface) {
+        return noteInput("group", { up: false, iface: "", stations: 0 })
+    }
+    const up = (await run(["iw", "dev", iface, "info"])).out.includes("type P2P-GO")
+    const stations = up
+        ? (await run(["iw", "dev", iface, "station", "dump"])).out.split("\n").filter((line) => line.startsWith("Station")).length
+        : 0
+    return noteInput("group", { up, iface, stations })
+}
+
+/** The local addresses that belong to the counted interfaces (the hotspot, Tailscale, a running group's). */
+function countedAddresses(config, extra = []) {
     try {
         return new Set(Deno.networkInterfaces()
-            .filter((entry) => config.countedInterfaces.includes(entry.name))
+            .filter((entry) => config.countedInterfaces.includes(entry.name) || extra.includes(entry.name))
             .map((entry) => entry.address))
     } catch {
         return new Set()
@@ -208,21 +232,23 @@ function hexAddress(hex, v6) {
 }
 
 /**
- * Who is using the robot right now: stations on the hotspot (phones, the controller app, laptops) and inbound
- * TCP sessions that arrived over the hotspot or Tailscale. Wired sessions (the other boards, a direct Ethernet
- * cable) don't count. Errs towards "nobody".
+ * Who is using the robot right now: stations on the hotspot (phones, the controller app, laptops), phones on the
+ * no-dongle group (groupStations; their traffic goes on to GOS, so they rarely show as inbound here) and inbound
+ * TCP sessions that arrived over the hotspot, the group or Tailscale. Wired sessions (the other boards, a direct
+ * Ethernet cable) don't count. Errs towards "nobody".
  */
 async function connectionsNow(config) {
+    const group = await groupNow(config)
     const stations = (await run(["iw", "dev", config.iface, "station", "dump"])).out
-        .split("\n").filter((line) => line.startsWith("Station")).length
+        .split("\n").filter((line) => line.startsWith("Station")).length + group.stations
     const rows = tcpRows()
     // state 0A = LISTEN, 01 = ESTABLISHED; an established row on a listening port is an inbound session
     const listening = new Set(rows.filter((row) => row.state == "0A").map((row) => row.localPort))
-    const counted = countedAddresses(config)
+    const counted = countedAddresses(config, group.up ? [group.iface] : [])
     const inbound = rows
         .filter((row) => row.state == "01" && listening.has(row.localPort) && counted.has(row.local))
         .map((row) => row.peer)
-    return noteInput("connections", { stations, inbound: [...new Set(inbound)] })
+    return noteInput("connections", { stations, groupStations: group.stations, inbound: [...new Set(inbound)] })
 }
 
 async function online(config) {
@@ -423,14 +449,21 @@ async function serve(config) {
         }
         try {
             if (state == "APDiscovery") {
-                if (await startAp(config)) {
+                const group = await groupNow(config)
+                if (group.up) {
+                    // the group owner holds the radio's one AP slot (#{AP, P2P-GO} <= 1): the hotspot can't start, and
+                    // the group (WPA2, its passphrase in nodongle's staging folder) is the way in instead
+                    log(`the Wi-Fi Direct group on ${group.iface} is up: it is the way in, the hotspot stays off`)
+                    apSince ??= nowS()
+                    state = "APUp"
+                } else if (await startAp(config)) {
                     apSince ??= nowS()
                     state = "APUp"
                 } else {
                     apFailed("start failed")
                 }
             } else if (state == "APUp") {
-                if (!(await inAp(config))) {
+                if (!(await inAp(config)) && !(await groupNow(config)).up) {
                     log("hotspot went down")
                     apFailed("went down")
                 } else if (nowS() - apSince >= config.apCheckMinutes * 60) {
@@ -477,8 +510,10 @@ async function serve(config) {
                     }
                 }
                 if (!trouble && kind == "wifiNoInternet") {
-                    // client mode: iw lists the access point as a station, so only inbound sessions count
-                    if ((await connectionsNow(config)).inbound.length > 0) {
+                    // client mode: iw lists the access point as a station, so only inbound sessions and the group's
+                    // phones count
+                    const who = await connectionsNow(config)
+                    if (who.inbound.length > 0 || who.groupStations > 0) {
                         lastUsed = nowS()
                     } else if (nowS() - lastUsed >= config.noInternetIdleMinutes * 60) {
                         log(`nobody connected for ${config.noInternetIdleMinutes} min`)

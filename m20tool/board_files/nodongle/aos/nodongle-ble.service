@@ -1,0 +1,13 @@
+# No-dongle phone link (/var/opt/robot/data/nodongle/README.md): written by nodongle_on.sh, never enabled (a reboot is
+# back to the dongle); nodongle_off.sh stops and removes it.
+[Unit]
+Description=No-dongle phone link: the dimensional Bluetooth handshake on AOS's hci0, pointing at the AOS group
+After=bluetooth.service nodongle-group.service
+Wants=bluetooth.service
+
+[Service]
+# BlueZ lets any user register GATT services and advertisements
+User=user
+ExecStart=/usr/bin/python3 /var/opt/robot/data/nodongle/aos/nodongle-ble.py
+Restart=always
+RestartSec=5

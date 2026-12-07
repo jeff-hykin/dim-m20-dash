@@ -155,6 +155,13 @@ Only two things are stable: being on the internet, or someone being connected. E
   Uninstalling this tool means restoring `host_start.sh` from `host_start.sh.orig-before-network-safety`, or the
   hotspot won't come back on its own after a radio hiccup.
 
+- **The no-dongle Wi-Fi Direct group** (`m20tool/board_files/nodongle`, off unless `nodongle_on.sh` ran): a P2P group
+  owner on `p2p0`, on `wlan0`'s channel. The radio allows one AP *or* one group owner, so while the group is up (its
+  `/run/nodongle/group.json`, `groupStateFile`) the hotspot can't start: AP mode then keeps the group as the way in
+  instead of starting the hotspot, and ExecStopPost skips `ap_start.sh`. Phones on the group count as "someone
+  connected" (its stations, and inbound sessions on `p2p0`). This tool never changes `p2p0`; the group follows `wlan0`'s
+  channel by itself.
+
 ## Risks
 
 - `systemctl restart network-safety` (or a crash) puts the hotspot up, so a remote session over Wi-Fi drops until

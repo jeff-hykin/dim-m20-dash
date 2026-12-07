@@ -41,6 +41,8 @@ case "$args" in
 esac
 `
 const AP_START = `#!/bin/bash
+# the no-dongle group's owner holds the radio's one AP slot: the hotspot can't start beside it
+[ -n "$NS_GROUP" ] && exit 1
 # a half-up hotspot: the start "succeeds" but the connection never comes up
 [ -n "$NS_AP_HALF" ] && exit 0
 echo myap50G > $NS_STATE/conn
@@ -49,7 +51,25 @@ const TAILSCALE = `#!/bin/sh
 if [ "$TS_ONLINE" = 1 ]; then echo '{"BackendState":"Running","Self":{"Online":true}}'; else echo '{"BackendState":"Running","Self":{"Online":false}}'; fi
 `
 
-type Scenario = { name: string; savedMode: string; connectedTo?: string; env: Record<string, string>; seconds: number }
+// p2p0 is a P2P group owner while NS_GROUP is set, with NS_GROUP_STATIONS phones on it
+const IW = `#!/bin/sh
+case "$*" in
+  "dev p2p0 info") [ -n "$NS_GROUP" ] && printf '\\ttype P2P-GO\\n' ;;
+  "dev p2p0 station dump") i=0; while [ $i -lt "\${NS_GROUP_STATIONS:-0}" ]; do echo "Station 02:00:00:00:00:0$i (on p2p0)"; i=$((i+1)); done ;;
+esac
+exit 0
+`
+
+type Played = { states: string[]; would: string[]; crashed: boolean }
+type Scenario = {
+    name: string
+    savedMode: string
+    connectedTo?: string
+    env: Record<string, string>
+    seconds: number
+    /** checks of its own on the script's real and --dry-run runs */
+    expect?: (real: Played, dry: Played) => void
+}
 
 const SCENARIOS: Scenario[] = [
     {
@@ -89,6 +109,28 @@ const SCENARIOS: Scenario[] = [
         },
         seconds: 20,
     },
+    {
+        name: "no-dongle group up, a phone on it (no hotspot: the group is the way in)",
+        savedMode: "ap",
+        env: { TS_ONLINE: "1", NS_GROUP: "1", NS_GROUP_STATIONS: "1" },
+        seconds: 12,
+        expect: (real, dry) => {
+            assertEquals(real.states.slice(0, 2), ["Boot -> APDiscovery", "APDiscovery -> APUp"])
+            // the phone keeps it in AP mode: never a Wi-Fi search, never the hotspot
+            assert(!real.states.some((s) => s.includes("Discovery -> ") && !s.startsWith("APDiscovery")), real.states.join(" | "))
+            assert(!dry.would.some((w) => w.includes("ap_start")), dry.would.join(" | "))
+        },
+    },
+    {
+        name: "no-dongle group up, nobody on it",
+        savedMode: "ap",
+        env: { TS_ONLINE: "1", NS_GROUP: "1" },
+        seconds: 12,
+        expect: (real, dry) => {
+            assert(real.states.some((s) => s.startsWith("APUp -> wifiInternet.Discovery")), real.states.join(" | "))
+            assert(!dry.would.some((w) => w.includes("ap_start")), dry.would.join(" | "))
+        },
+    },
 ]
 
 async function play(command: string[], scenario: Scenario) {
@@ -99,7 +141,10 @@ async function play(command: string[], scenario: Scenario) {
         Deno.writeTextFileSync(`${dir}/bin/nmcli`, NMCLI, { mode: 0o755 })
         Deno.writeTextFileSync(`${dir}/bin/ap_start`, AP_START, { mode: 0o755 })
         Deno.writeTextFileSync(`${dir}/bin/tailscale`, TAILSCALE, { mode: 0o755 })
-        Deno.writeTextFileSync(`${dir}/bin/iw`, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+        Deno.writeTextFileSync(`${dir}/bin/iw`, IW, { mode: 0o755 })
+        if (scenario.env.NS_GROUP) {
+            Deno.writeTextFileSync(`${dir}/group.json`, JSON.stringify({ ssid: "DIRECT-ab-m20-aos", interface: "p2p0" }))
+        }
         if (scenario.connectedTo) {
             Deno.writeTextFileSync(`${dir}/state/conn`, `${scenario.connectedTo}\n`)
         }
@@ -117,6 +162,7 @@ async function play(command: string[], scenario: Scenario) {
                 onlineCheckSeconds: 1,
                 pollSeconds: 0.1,
                 countedInterfaces: ["m20test0"],
+                groupStateFile: `${dir}/group.json`,
             }),
         )
         const child = new Deno.Command(command[0], {
@@ -185,6 +231,7 @@ Deno.test({
         for (const { scenario, sReal, sDry, cReal, cDry } of rows) {
             assert(!sReal.crashed && !sDry.crashed, `${scenario.name}: the script crashed`)
             assert(sReal.states.length >= 2, `${scenario.name}: ${sReal.states.join(" | ")}`)
+            scenario.expect?.(sReal, sDry)
             const real = cReal ? samePrefix(sReal.states, cReal.states) : null
             const dry = cDry ? samePrefix(sDry.states, cDry.states) : null
             const would = cDry ? samePrefix(sDry.would, cDry.would) : null

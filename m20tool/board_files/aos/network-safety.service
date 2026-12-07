@@ -14,8 +14,9 @@ ExecStart=/usr/local/libexec/m20-network-safety run
 WatchdogSec=900
 NotifyAccess=all
 # however the tool ends (crash, hang, kill, stop), the radio lands on the factory hotspot;
-# skipped when the hotspot is already up, so a restart loop can't keep recreating it
-ExecStopPost=/bin/sh -c 'nmcli -g GENERAL.CONNECTION device show wlan0 | grep -qx myap50G || /opt/robot/scripts/board_resources/wifi/ap_start.sh start 5G'
+# skipped when the hotspot is already up, so a restart loop can't keep recreating it, and while the no-dongle Wi-Fi
+# Direct group owns p2p0 (it holds the radio's one AP slot and is the way in; ap_start.sh would also reset the regdomain)
+ExecStopPost=/bin/sh -c 'nmcli -g GENERAL.CONNECTION device show wlan0 | grep -qx myap50G || iw dev p2p0 info 2>/dev/null | grep -q "type P2P-GO" || /opt/robot/scripts/board_resources/wifi/ap_start.sh start 5G'
 Restart=always
 RestartSec=30
 
