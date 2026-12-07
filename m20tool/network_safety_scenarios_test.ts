@@ -117,7 +117,10 @@ const SCENARIOS: Scenario[] = [
         expect: (real, dry) => {
             assertEquals(real.states.slice(0, 2), ["Boot -> APDiscovery", "APDiscovery -> APUp"])
             // the phone keeps it in AP mode: never a Wi-Fi search, never the hotspot
-            assert(!real.states.some((s) => s.includes("Discovery -> ") && !s.startsWith("APDiscovery")), real.states.join(" | "))
+            assert(
+                !real.states.some((s) => s.includes("Discovery -> ") && !s.startsWith("APDiscovery")),
+                real.states.join(" | "),
+            )
             assert(!dry.would.some((w) => w.includes("ap_start")), dry.would.join(" | "))
         },
     },
@@ -143,7 +146,10 @@ async function play(command: string[], scenario: Scenario) {
         Deno.writeTextFileSync(`${dir}/bin/tailscale`, TAILSCALE, { mode: 0o755 })
         Deno.writeTextFileSync(`${dir}/bin/iw`, IW, { mode: 0o755 })
         if (scenario.env.NS_GROUP) {
-            Deno.writeTextFileSync(`${dir}/group.json`, JSON.stringify({ ssid: "DIRECT-ab-m20-aos", interface: "p2p0" }))
+            Deno.writeTextFileSync(
+                `${dir}/group.json`,
+                JSON.stringify({ ssid: "DIRECT-ab-m20-aos", interface: "p2p0" }),
+            )
         }
         if (scenario.connectedTo) {
             Deno.writeTextFileSync(`${dir}/state/conn`, `${scenario.connectedTo}\n`)
