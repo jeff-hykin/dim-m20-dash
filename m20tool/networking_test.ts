@@ -429,6 +429,8 @@ function dongle(f: Fake, driver: string) {
         }),
     )
     Deno.writeTextFileSync(`${f.dir}/bin/rtl8851bu`, driver, { mode: 0o755 })
+    // its running service's control socket (only its being there is looked at)
+    Deno.writeTextFileSync(`${f.root}/run/rtl8851bu.sock`, "")
     // plugged in on GOS's USB, with its own strings
     const usb = `${f.root}/sys/bus/usb/devices/7-1.2`
     Deno.mkdirSync(usb, { recursive: true })
@@ -522,6 +524,22 @@ Deno.test("networking-manager: GOS's dongle before its driver has ctl: a card fr
         assertEquals(status.reason, card.mode_reason)
         // AOS's card still goes to AOS
         assertEquals((await manager(f, ["status"])).json.ssid, "dimensional-edge")
+    } finally {
+        Deno.removeSync(f.dir, { recursive: true })
+    }
+})
+
+Deno.test("networking-manager: GOS's dongle plugged in, its driver not up yet: a card that says so, AOS's still listed", async () => {
+    const f = fake("office-wifi", { "office-wifi": OFFICE }, VISIBLE)
+    dongle(f, CTL_DRIVER)
+    Deno.removeSync(`${f.root}/run/rtl8851bu.go.json`)
+    Deno.removeSync(`${f.root}/run/rtl8851bu.sock`)
+    try {
+        const cards = await manager(f, ["cards"])
+        assertEquals(cards.code, 0, cards.reason)
+        assertEquals(cards.json.cards.length, 2)
+        assert(cards.json.cards[1].mode_reason.includes("isn't running yet"), cards.json.cards[1].mode_reason)
+        assert(!read(f, "log").includes("rtl8851bu ctl card"), "asked a driver that has no socket")
     } finally {
         Deno.removeSync(f.dir, { recursive: true })
     }

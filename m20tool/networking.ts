@@ -740,7 +740,8 @@ export async function dongleCard(): Promise<Record<string, unknown> | null> {
         where: "on GOS",
         generation: generationOf(usb?.product ?? ""),
     }
-    const answered = await ctl(["card"])
+    // no socket: the driver is starting (or just unplugged): a card that says so, never an error for the whole list
+    const answered = exists(DONGLE_CONTROL) ? await ctl(["card"]).catch(() => null) : null
     if (answered) {
         return {
             ...answered,
