@@ -547,7 +547,7 @@ function networkSafetyStep(dog: Dog): Step {
     }
 }
 
-/** GOS's RTL8851BU USB Wi-Fi driver onto the same network AOS joins (rtwlan0; nothing moves off eth0 unless bound to it) */
+/** GOS's RTL8851BU dongle: the Wi-Fi Direct group plus a link on the network AOS joins (rtwlan1; nothing moves off eth0 unless bound to it) */
 export function usbWifiStep(dog: Dog, ssid: string, password: string): Step {
     const id = "gos/usb-wifi"
     const binary = needsUpload(
@@ -560,7 +560,7 @@ export function usbWifiStep(dog: Dog, ssid: string, password: string): Step {
     const step = boardStepOf(
         dog.gos,
         id,
-        `GOS: USB Wi-Fi on the RTL8851BU dongle, joining "${ssid}" as rtwlan0 (a fallback: only a metric-4000 default, so eth0 stays the default; Tailscale kept off it)`,
+        `GOS: the RTL8851BU dongle (rtl8851bu serve): the phone app's Wi-Fi Direct group on rtwlan0, and joining "${ssid}" as rtwlan1 (a fallback: only a metric-4000 default, so eth0 stays the default; Tailscale kept off it)`,
         () => ({ upload: binary.upload(), usbWifiSha256: USB_WIFI_SHA256, ssid, password }),
         { before: binary.before, planExtra: binary.planExtra },
     )

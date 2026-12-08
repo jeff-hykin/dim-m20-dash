@@ -1,4 +1,4 @@
-// The USB Wi-Fi step never prints its password, and the NAR reader m20tool unpacks the cached driver with.
+// The USB Wi-Fi step never prints its password; it installs `rtl8851bu serve` on a fake GOS (idempotent, revertible); the NAR reader m20tool unpacks the cached driver with.
 import { assert, assertEquals } from "@std/assert"
 import { describe } from "./board.ts"
 import { planLines } from "./board_step.ts"
@@ -99,4 +99,125 @@ Deno.test("readNar unpacks a directory with an executable, a nested file and a s
     assertEquals(files.get("bin/rtl8851bu"), binary)
     assertEquals(new TextDecoder().decode(files.get("readme")), "hello")
     assertEquals([...files.keys()].sort(), ["bin/rtl8851bu", "readme"])
+})
+
+const MAIN = new URL("./main.ts", import.meta.url).pathname
+/** systemctl on a fake GOS: units' enabled/active state as files in $FAKE, every call logged */
+const SYSTEMCTL = `#!/bin/bash
+echo "systemctl $*" >> $FAKE/log
+unit="\${@: -1}"
+case "$1" in
+  is-active) [ -f "$FAKE/active-$unit" ];;
+  is-enabled) [ -f "$FAKE/enabled-$unit" ] && echo enabled || echo disabled;;
+  enable) touch "$FAKE/enabled-$unit"; [ "$2" = --now ] && touch "$FAKE/active-$unit"; true;;
+  disable) rm -f "$FAKE/enabled-$unit"; [ "$2" = --now ] && rm -f "$FAKE/active-$unit"; true;;
+  start|restart) touch "$FAKE/active-$unit";;
+  stop) rm -f "$FAKE/active-$unit";;
+esac
+`
+
+async function gosStep(fake: string, mode: string, params: Record<string, unknown>) {
+    const out = await new Deno.Command(Deno.execPath(), {
+        args: ["run", "-A", "--unstable-net", MAIN, "board-step", "gos/usb-wifi", mode],
+        env: { M20_TEST_ROOT: `${fake}/root`, FAKE: fake, NO_COLOR: "1", PATH: `${fake}/bin:${Deno.env.get("PATH")}` },
+        stdin: "piped",
+        stdout: "piped",
+        stderr: "piped",
+    }).spawn()
+    const writer = out.stdin.getWriter()
+    await writer.write(new TextEncoder().encode(JSON.stringify(params)))
+    await writer.close()
+    const done = await out.output()
+    const text = new TextDecoder().decode(done.stdout)
+    const line = text.split("\n").reverse().find((l) => l.startsWith("M20TOOL "))
+    assert(line, `${mode}: ${new TextDecoder().decode(done.stderr)}`)
+    const result = JSON.parse(line.slice(8))
+    assert(!result.error, `${mode}: ${result.error}`)
+    return result as { todos: string[]; data?: { live?: { restart?: boolean } } }
+}
+
+Deno.test("gos/usb-wifi: installs rtl8851bu serve in place of the old station-only unit, a rerun changes nothing, the revert removes the unit", async () => {
+    const fake = Deno.makeTempDirSync({ prefix: "m20usbwifi-" })
+    const root = `${fake}/root`
+    const read = (path: string) => Deno.readTextFileSync(`${root}${path}`)
+    const there = (path: string) => {
+        try {
+            Deno.statSync(`${root}${path}`)
+            return true
+        } catch {
+            return false
+        }
+    }
+    try {
+        Deno.mkdirSync(`${fake}/bin`)
+        Deno.writeTextFileSync(`${fake}/bin/systemctl`, SYSTEMCTL, { mode: 0o755 })
+        // a GOS from the old setup: the station-only unit, enabled and running
+        Deno.mkdirSync(`${root}/etc/systemd/system`, { recursive: true })
+        Deno.writeTextFileSync(`${root}/etc/systemd/system/rtl8851bu.service`, "[Service]\nExecStart=rtl8851bu run\n")
+        Deno.writeTextFileSync(`${fake}/enabled-rtl8851bu.service`, "")
+        Deno.writeTextFileSync(`${fake}/active-rtl8851bu.service`, "")
+        const binary = new TextEncoder().encode("\x7fELF the serve build")
+        const sha = [...new Uint8Array(await crypto.subtle.digest("SHA-256", binary))].map((b) =>
+            b.toString(16).padStart(2, "0")
+        ).join("")
+        const upload = "/tmp/m20tool-upload-rtl8851bu"
+        Deno.mkdirSync(`${root}/tmp`, { recursive: true })
+        Deno.writeFileSync(`${root}${upload}`, binary)
+        const params = { ssid: "office", password: PASSWORD, usbWifiSha256: sha }
+
+        const before = await gosStep(fake, "check", params)
+        assert(
+            before.todos.some((t) => t.includes("old /etc/systemd/system/rtl8851bu.service")),
+            before.todos.join("\n"),
+        )
+        assert(before.todos.some((t) => t.includes("/etc/rtl8851bu-go/pw")), before.todos.join("\n"))
+        await gosStep(fake, "apply", { ...params, upload, live: before.data!.live })
+
+        assertEquals((await gosStep(fake, "check", params)).todos, [])
+        assert(!there("/etc/systemd/system/rtl8851bu.service"), "the old unit is still there")
+        assert(!there(upload), "the upload is still there")
+        const unit = read("/etc/systemd/system/rtl8851bu-go.service")
+        assert(
+            unit.includes("rtl8851bu serve --mode both") && unit.includes("--sta-config /etc/rtl8851bu/config"),
+            unit,
+        )
+        assertEquals(read("/etc/rtl8851bu/config"), `ssid=office\npassword=${PASSWORD}\n`)
+        assertEquals(Deno.statSync(`${root}/etc/rtl8851bu/config`).mode! & 0o777, 0o600)
+        const passphrase = read("/etc/rtl8851bu-go/pw").trim()
+        assert(/^[A-Za-z0-9]{20}$/.test(passphrase), passphrase)
+        assertEquals(Deno.statSync(`${root}/etc/rtl8851bu-go/pw`).mode! & 0o777, 0o600)
+        let log = Deno.readTextFileSync(`${fake}/log`)
+        assert(log.includes("systemctl disable --now rtl8851bu.service"), log)
+        assert(log.includes("systemctl restart rtl8851bu-go.service"), log)
+        assert(!log.includes(PASSWORD), "the password was on a command line")
+
+        // Desktop's ctl connect adds a hostname, and the group keeps its passphrase: a rerun leaves both, restarts nothing
+        Deno.writeTextFileSync(`${root}/etc/rtl8851bu/config`, `ssid=office\npassword=${PASSWORD}\nhostname=m20-gos\n`)
+        Deno.removeSync(`${fake}/log`)
+        const again = await gosStep(fake, "check", params)
+        assertEquals(again.todos, [])
+        await gosStep(fake, "apply", { ...params, live: again.data!.live })
+        log = Deno.readTextFileSync(`${fake}/log`)
+        assert(!/restart|disable|start rtl8851bu-go/.test(log.replace("is-active", "")), log)
+        assert(read("/etc/rtl8851bu/config").includes("hostname=m20-gos"))
+        assertEquals(read("/etc/rtl8851bu-go/pw").trim(), passphrase)
+
+        // another network: the config is rewritten and the service restarted
+        const other = await gosStep(fake, "check", { ...params, ssid: "lab" })
+        assertEquals(other.todos, ["/etc/rtl8851bu/config missing or for another network"])
+        assertEquals(other.data!.live!.restart, true)
+
+        // the revert: the unit stopped and gone; the binary, network and passphrase stay
+        assertEquals((await gosStep(fake, "revert-check", params)).todos.length, 2)
+        await gosStep(fake, "revert", params)
+        assertEquals((await gosStep(fake, "revert-check", params)).todos, [])
+        assert(!there("/etc/systemd/system/rtl8851bu-go.service"))
+        assert(
+            there("/usr/local/libexec/rtl8851bu/rtl8851bu") && there("/etc/rtl8851bu/config") &&
+                there("/etc/rtl8851bu-go/pw"),
+        )
+        assert(Deno.readTextFileSync(`${fake}/log`).includes("systemctl disable --now rtl8851bu-go.service"))
+    } finally {
+        Deno.removeSync(fake, { recursive: true })
+    }
 })

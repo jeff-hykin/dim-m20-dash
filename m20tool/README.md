@@ -115,14 +115,20 @@ the later ones need stops it: this computer's key on GOS / AOS, and network-safe
      drop-ins (one pinned all of dimos to the isolated cores, where it piled onto core 4).
    - joins the Wi-Fi from step 1: saved with autoconnect off (network-safety alone decides), network-safety restarted
      into Wi-Fi mode, then it waits for wlan0 to be on it and pings over wlan0.
-   - GOS's USB Wi-Fi on an RTL8851BU dongle (0bda:b851), onto the same network: the user-space driver from
+   - GOS's RTL8851BU dongle (0bda:b851): the phone app's Wi-Fi Direct group and a link onto the same network, at once
+     on one channel (`rtl8851bu serve --mode both`), from the user-space driver in
      [rtl8851bu_mac](https://github.com/jeff-hykin/rtl8851bu_mac), a static aarch64 binary that nix built and pushed to
      the dimos nix cache (R2). `usb_wifi.ts` downloads the pinned build over plain HTTPS (no nix here) and checks its
-     hash; GOS gets `/usr/local/libexec/rtl8851bu/rtl8851bu`, `rtl8851bu.service` and a root-only
-     `/etc/rtl8851bu/config`. The link is `rtwlan0`, a fallback: only a default route at metric 4000 (GOS's kernel has
-     no policy routing), so only sockets bound to it use it (`curl --interface rtwlan0`) until eth0's default goes away,
-     and Tailscale's WireGuard UDP is dropped on it so Tailscale never prefers it. A new build:
-     `deno run -A scripts/push_prebuilt.ts` in rtl8851bu_mac prints the three pins for `usb_wifi.ts`.
+     hash; GOS gets `/usr/local/libexec/rtl8851bu/rtl8851bu`, `rtl8851bu-go.service`, a root-only
+     `/etc/rtl8851bu/config` (rewritten only when it names another network: Desktop's `ctl connect` changes it too) and,
+     once, a random group passphrase in `/etc/rtl8851bu-go/pw`. The old station-only `rtl8851bu.service` is stopped and
+     removed. The group is `DIRECT-xy-m20` at 192.168.49.1 on `rtwlan0`; the link is `rtwlan1`, a fallback: only a
+     default route at metric 4000 (GOS's kernel has no policy routing), so only sockets bound to it use it
+     (`curl --interface rtwlan1`) until eth0's default goes away, and Tailscale's WireGuard UDP is dropped on it so
+     Tailscale never prefers it. Desktop's mode (internet, direct, both) lives in `/var/lib/rtl8851bu/settings`, which
+     setup leaves alone. `m20tool setup-step gos/usb-wifi --revert` stops and removes the unit (binary, network and
+     passphrase stay). A new build: `deno run -A scripts/push_prebuilt.ts` in rtl8851bu_mac prints the three pins for
+     `usb_wifi.ts`.
    - GOS's uplink through AOS's Wi-Fi (`aos-uplink`), once AOS has internet.
    - the dimos Hosts on GOS, AOS and NOS ([below](#the-dimos-hosts)), once GOS has internet.
    - m20tool itself on GOS and AOS (`/usr/local/bin/m20tool`, `~/.local/bin/m20`), then DimOS Desktop's networking

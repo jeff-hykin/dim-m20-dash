@@ -5,12 +5,12 @@ import { download } from "./downloads.ts"
 
 /** the public URL of the dimos-nix-cache bucket */
 export const NIX_CACHE = "https://pub-18ed8210d82a4563a7e7269c4ce48a1c.r2.dev"
-/** `nix build github:jeff-hykin/rtl8851bu_mac/60edca2#rtl8851bu-aarch64-linux`'s output (pushed by its
+/** `nix build github:jeff-hykin/rtl8851bu_mac/99d4059#rtl8851bu-aarch64-linux` (branch jeff/feat/sta_go_concurrent: `serve`)'s output (pushed by its
  * scripts/push_prebuilt.ts, which prints these three pins), and its NAR's sha256 (hex) */
-export const USB_WIFI_STORE_PATH = "/nix/store/idhqh70gxsyl6shhhyw1695jqnpyrn1w-rtl8851bu-0.1.0"
-export const USB_WIFI_NAR_SHA256 = "c0d7494bbb18dde63a93c4542a90589e7a070afe078b8233bfbae0fb0e271e79"
+export const USB_WIFI_STORE_PATH = "/nix/store/97zqxqfcpwjpwpgaqyiqy5z4dh80siyi-rtl8851bu-0.1.0"
+export const USB_WIFI_NAR_SHA256 = "a22616c42f9104501bf19775498999ba05640cdc066da3dae9d2659f0fed4d37"
 /** the binary's own sha256 (hex): what the board step compares the installed one against */
-export const USB_WIFI_SHA256 = "4ced8885ee6c0058304d95b7618ae8c8d17ac9d6d0c868277fbdd9760410d339"
+export const USB_WIFI_SHA256 = "c8d85848bee95eae26aea605b060865b7a7fbdc75f0e5f47f255bdd3fd2ccee6"
 
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("")
 

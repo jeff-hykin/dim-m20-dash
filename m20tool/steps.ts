@@ -805,33 +805,49 @@ const networkSafety: BoardStep = {
     ],
 }
 
-/** the RTL8851BU USB Wi-Fi driver (a static binary, from the R2 nix cache), its unit and its root-only config */
+/** the RTL8851BU driver (static, from the R2 nix cache) as `rtl8851bu serve`: unit, network file, group passphrase */
 export const USB_WIFI_BIN = "/usr/local/libexec/rtl8851bu/rtl8851bu"
 const USB_WIFI_CONFIG = "/etc/rtl8851bu/config"
-const USB_WIFI_FILES = () => [file("/etc/systemd/system/rtl8851bu.service", "gos/rtl8851bu.service", 0o644)]
+const USB_WIFI_UNIT = "rtl8851bu-go.service"
+const USB_WIFI_UNIT_PATH = `/etc/systemd/system/${USB_WIFI_UNIT}`
+/** the station-only unit setup shipped before serve (it ran the dongle as rtwlan0 alone) */
+const OLD_USB_WIFI_UNIT = "rtl8851bu.service"
+const OLD_USB_WIFI_UNIT_PATH = `/etc/systemd/system/${OLD_USB_WIFI_UNIT}`
+/** the group's passphrase: made once, kept (the phone app has it) */
+const USB_WIFI_GROUP_PW = "/etc/rtl8851bu-go/pw"
+const USB_WIFI_FILES = () => [file(USB_WIFI_UNIT_PATH, "gos/rtl8851bu-go.service", 0o644)]
+/** ssid= and password= lines (`rtl8851bu ctl connect` rewrites them, and may add hostname=) */
 const usbWifiConfig = (p: Params) => `ssid=${p.ssid}\npassword=${p.password ?? ""}\n`
+const usbWifiConfigSame = (p: Params) => {
+    const lines = (readText(USB_WIFI_CONFIG) ?? "").split("\n")
+    return lines.includes(`ssid=${p.ssid}`) && lines.includes(`password=${p.password ?? ""}`)
+}
+/** 20 letters and digits, as Android's own group owners use */
+function groupPassphrase(): string {
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    return [...crypto.getRandomValues(new Uint8Array(20))].map((b) => chars[b % chars.length]).join("")
+}
 
-/** The dongle's link comes up as rtwlan0 with routes only at metric 4000, so nothing that isn't bound to it moves off
- * eth0. Restarted only when the binary, unit or config changed (a restart drops rtwlan0 for ~15 s, nothing else). */
+// group + fallback link (metric 4000) on one channel; restarted only on a change; the revert removes just the unit
 const usbWifi: BoardStep = {
     id: "gos/usb-wifi",
     board: "GOS",
     title:
-        "GOS: USB Wi-Fi on the RTL8851BU dongle (rtl8851bu.service -> rtwlan0, a fallback: only a metric-4000 default, Tailscale kept off it)",
+        `GOS: the RTL8851BU dongle as ${USB_WIFI_UNIT} (rtl8851bu serve: the phone's Wi-Fi Direct group on rtwlan0 plus a fallback link on rtwlan1, only a metric-4000 default, Tailscale kept off it)`,
     root: true,
     check: async (p) => {
         const changed = [
             ...((await sha256(USB_WIFI_BIN)) === p.usbWifiSha256 ? [] : [`${USB_WIFI_BIN} missing or not this build`]),
             ...filesDiffer(USB_WIFI_FILES()),
-            ...(sameFile(USB_WIFI_CONFIG, usbWifiConfig(p))
-                ? []
-                : [`${USB_WIFI_CONFIG} missing or for another network`]),
+            ...(usbWifiConfigSame(p) ? [] : [`${USB_WIFI_CONFIG} missing or for another network`]),
         ]
         return {
             todos: [
                 ...changed,
-                ...(await notEnabled("rtl8851bu.service")),
-                ...((await active("rtl8851bu.service")) ? [] : ["rtl8851bu.service not running"]),
+                ...(exists(USB_WIFI_GROUP_PW) ? [] : [`${USB_WIFI_GROUP_PW} (the group's passphrase) missing`]),
+                ...(exists(OLD_USB_WIFI_UNIT_PATH) ? [`old ${OLD_USB_WIFI_UNIT_PATH} still there`] : []),
+                ...(await notEnabled(USB_WIFI_UNIT)),
+                ...((await active(USB_WIFI_UNIT)) ? [] : [`${USB_WIFI_UNIT} not running`]),
             ],
             data: { live: { restart: changed.length > 0 } },
         }
@@ -848,29 +864,72 @@ const usbWifi: BoardStep = {
                 }
             },
         },
+        {
+            kind: "do",
+            text: `stop and disable the old ${OLD_USB_WIFI_UNIT} and remove its unit (if there)`,
+            run: async () => {
+                if (exists(OLD_USB_WIFI_UNIT_PATH)) {
+                    await exec(["systemctl", "disable", "--now", OLD_USB_WIFI_UNIT])
+                    removeFiles([OLD_USB_WIFI_UNIT_PATH])
+                }
+            },
+        },
         ...putAll(USB_WIFI_FILES()),
         {
             kind: "do",
-            text: `${USB_WIFI_CONFIG} (600, root only): ssid=${p.ssid} password=${MASK}`,
+            text:
+                `${USB_WIFI_CONFIG} (600, root only): ssid=${p.ssid} password=${MASK} (only when it names another network)`,
             run: () => {
-                Deno.mkdirSync(at("/etc/rtl8851bu"), { recursive: true, mode: 0o700 })
-                put(USB_WIFI_CONFIG, usbWifiConfig(p), 0o600)
+                if (!usbWifiConfigSame(p)) {
+                    Deno.mkdirSync(at("/etc/rtl8851bu"), { recursive: true, mode: 0o700 })
+                    put(USB_WIFI_CONFIG, usbWifiConfig(p), 0o600)
+                }
+            },
+        },
+        {
+            kind: "do",
+            text:
+                `${USB_WIFI_GROUP_PW} (600, root only): a new random passphrase for the group (only if missing: the phone app has it)`,
+            run: () => {
+                if (!exists(USB_WIFI_GROUP_PW)) {
+                    Deno.mkdirSync(at("/etc/rtl8851bu-go"), { recursive: true, mode: 0o755 })
+                    put(USB_WIFI_GROUP_PW, `${groupPassphrase()}\n`, 0o600)
+                }
             },
         },
         daemonReload(),
-        sys("systemctl", "enable", "rtl8851bu.service"),
+        sys("systemctl", "enable", USB_WIFI_UNIT),
         {
             kind: "do",
-            text: "systemctl restart rtl8851bu.service if anything above changed, else start it if it isn't running",
+            text: `systemctl restart ${USB_WIFI_UNIT} if anything above changed, else start it if it isn't running`,
             run: async () => {
                 if (p.live?.restart) {
-                    await exec(["systemctl", "restart", "rtl8851bu.service"])
-                } else if (!(await active("rtl8851bu.service"))) {
-                    await exec(["systemctl", "start", "rtl8851bu.service"])
+                    await exec(["systemctl", "restart", USB_WIFI_UNIT])
+                } else if (!(await active(USB_WIFI_UNIT))) {
+                    await exec(["systemctl", "start", USB_WIFI_UNIT])
                 }
             },
         },
     ],
+    revert: {
+        check: async () => [
+            ...(exists(USB_WIFI_UNIT_PATH) ? [`${USB_WIFI_UNIT_PATH} is there`] : []),
+            ...((await active(USB_WIFI_UNIT)) ? [`${USB_WIFI_UNIT} running`] : []),
+        ],
+        actions: () => [
+            {
+                kind: "do",
+                text: `stop and disable ${USB_WIFI_UNIT} (if there; the radio powers off)`,
+                run: async () => {
+                    if (exists(USB_WIFI_UNIT_PATH) || (await active(USB_WIFI_UNIT))) {
+                        await exec(["systemctl", "disable", "--now", USB_WIFI_UNIT])
+                    }
+                },
+            },
+            unput(USB_WIFI_UNIT_PATH),
+            daemonReload(),
+        ],
+    },
 }
 
 const DDS_RULES = [["INPUT", "-i"], ["OUTPUT", "-o"], ["FORWARD", "-o"]]

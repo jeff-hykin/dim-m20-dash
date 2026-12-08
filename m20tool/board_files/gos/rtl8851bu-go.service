@@ -1,0 +1,13 @@
+[Unit]
+Description=RTL8851BU dongle (rtl8851bu serve, github.com/jeff-hykin/rtl8851bu_mac): the phone app's Wi-Fi Direct group (rtwlan0, 192.168.49.1) and a fallback link on the office Wi-Fi (rtwlan1, metric 4000), one channel; control socket /run/rtl8851bu.sock
+After=network.target
+Conflicts=rtl8851bu.service
+
+[Service]
+# the mode (internet, direct, both) Desktop picks is kept in /var/lib/rtl8851bu/settings and wins over --mode
+ExecStart=/usr/local/libexec/rtl8851bu/rtl8851bu serve --mode both --name m20 --password-file /etc/rtl8851bu-go/pw --channel 149 --sta-config /etc/rtl8851bu/config --control-group user
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
