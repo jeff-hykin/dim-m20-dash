@@ -613,7 +613,21 @@ export const cardId = (bus: string, mac: string | null, iface: string) =>
     `${bus}-${mac ? mac.replaceAll(":", "").toLowerCase() : iface}`
 
 /** words that say nothing about which adapter it is */
-const GENERIC_WORDS = ["usb", "wlan", "wireless", "wifi", "wi-fi", "network", "adapter", "device", "nic", "lan", "card", "2.0", "3.0"]
+const GENERIC_WORDS = [
+    "usb",
+    "wlan",
+    "wireless",
+    "wifi",
+    "wi-fi",
+    "network",
+    "adapter",
+    "device",
+    "nic",
+    "lan",
+    "card",
+    "2.0",
+    "3.0",
+]
 
 /** a card's name: its USB model ("Realtek 802.11ac NIC"), plus the chipset when the product is missing or generic */
 export function cardName(bus: string, chipset: string | null, manufacturer = "", product = ""): string {
@@ -683,7 +697,9 @@ async function setPowerSave(p: Params) {
     }
     const set = await run(["iw", "dev", iface, "set", "power_save", p.on ? "on" : "off"])
     if (set.code !== 0) {
-        throw new Refused(set.code === 127 ? "iw isn't installed (it sets power saving)" : `iw: ${lastLine(set.stderr)}`)
+        throw new Refused(
+            set.code === 127 ? "iw isn't installed (it sets power saving)" : `iw: ${lastLine(set.stderr)}`,
+        )
     }
     // NetworkManager's 802-11-wireless.powersave: 3 enable, 2 disable
     await nmcli(["connection", "modify", now.connection, "802-11-wireless.powersave", p.on ? "3" : "2"])
@@ -864,7 +880,12 @@ export async function dongleCard(): Promise<Record<string, unknown> | null> {
     }
     const answered = await ctl(["card"])
     if (answered) {
-        return { ...answered, ...named, generation: answered.generation ?? named.generation, bands: answered.bands ?? [] }
+        return {
+            ...answered,
+            ...named,
+            generation: answered.generation ?? named.generation,
+            bands: answered.bands ?? [],
+        }
     }
     let go: { bssid?: string; interface?: string; freq?: number; channel?: number } = {}
     try {
@@ -925,11 +946,19 @@ async function onAos(args: string[], stdinText: string) {
     const command = ["m20tool", "networking-manager", "--local", ...args].map(quote).join(" ")
     const result = await onBoard(AOS, command, { stdinText })
     if (result.code === 255) {
-        return { code: 1, stdout: "", stderr: `can't reach AOS (${AOS_IP}) over ssh: ${lastLine(result.stderr) || "no answer"}` }
+        return {
+            code: 1,
+            stdout: "",
+            stderr: `can't reach AOS (${AOS_IP}) over ssh: ${lastLine(result.stderr) || "no answer"}`,
+        }
     }
     if (result.code === 127 || (result.code === 2 && !result.stderr.includes("usage: manager"))) {
         // no m20tool there, or one from before networking-manager (its CLI says "unknown command")
-        return { code: 1, stdout: "", stderr: "AOS's m20tool is missing or too old for this: run m20tool install-on-dog" }
+        return {
+            code: 1,
+            stdout: "",
+            stderr: "AOS's m20tool is missing or too old for this: run m20tool install-on-dog",
+        }
     }
     return result
 }

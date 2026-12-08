@@ -386,13 +386,26 @@ function dongle(f: Fake, driver: string) {
     Deno.mkdirSync(`${f.root}/run`, { recursive: true })
     Deno.writeTextFileSync(
         `${f.root}/run/rtl8851bu.go.json`,
-        JSON.stringify({ ssid: "DIRECT-4H-m20", freq: 5745, channel: 149, interface: "rtwlan0", bssid: "90:de:80:62:b4:45" }),
+        JSON.stringify({
+            ssid: "DIRECT-4H-m20",
+            freq: 5745,
+            channel: 149,
+            interface: "rtwlan0",
+            bssid: "90:de:80:62:b4:45",
+        }),
     )
     Deno.writeTextFileSync(`${f.dir}/bin/rtl8851bu`, driver, { mode: 0o755 })
     // plugged in on GOS's USB, with its own strings
     const usb = `${f.root}/sys/bus/usb/devices/7-1.2`
     Deno.mkdirSync(usb, { recursive: true })
-    for (const [name, value] of Object.entries({ idVendor: "0bda", idProduct: "b851", manufacturer: "Realtek", product: "802.11ax WLAN Adapter" })) {
+    for (
+        const [name, value] of Object.entries({
+            idVendor: "0bda",
+            idProduct: "b851",
+            manufacturer: "Realtek",
+            product: "802.11ax WLAN Adapter",
+        })
+    ) {
         Deno.writeTextFileSync(`${usb}/${name}`, `${value}\n`)
     }
 }
@@ -431,7 +444,10 @@ Deno.test("networking-manager: one card (AOS's), named from its bus and driver, 
         assertEquals(cards.json, { cards: [AOS_CARD] })
         // its own id and none works; another isn't here
         assertEquals((await manager(f, ["status", "--card", AOS_CARD.id])).json.ssid, "dimensional-edge")
-        assertEquals((await manager(f, ["status", "--card", "usb-000000000000"])).reason, "no Wi-Fi card usb-000000000000 here")
+        assertEquals(
+            (await manager(f, ["status", "--card", "usb-000000000000"])).reason,
+            "no Wi-Fi card usb-000000000000 here",
+        )
         assert(!/connection (add|modify|up|delete|edit)|systemctl (stop|start)|iw dev wlan0 set/.test(read(f, "log")))
         // power saving: now (iw) and for next time (its profile); its mode can't change
         assertEquals((await manager(f, ["power-save", "on", "--card", AOS_CARD.id])).json, {})

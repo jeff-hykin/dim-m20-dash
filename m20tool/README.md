@@ -115,8 +115,8 @@ the later ones need stops it: this computer's key on GOS / AOS, and network-safe
      drop-ins (one pinned all of dimos to the isolated cores, where it piled onto core 4).
    - joins the Wi-Fi from step 1: saved with autoconnect off (network-safety alone decides), network-safety restarted
      into Wi-Fi mode, then it waits for wlan0 to be on it and pings over wlan0.
-   - GOS's RTL8851BU dongle (0bda:b851): the phone app's Wi-Fi Direct group and a link onto the same network, at once
-     on one channel (`rtl8851bu serve --mode both`), from the user-space driver in
+   - GOS's RTL8851BU dongle (0bda:b851): the phone app's Wi-Fi Direct group and a link onto the same network, at once on
+     one channel (`rtl8851bu serve --mode both`), from the user-space driver in
      [rtl8851bu_mac](https://github.com/jeff-hykin/rtl8851bu_mac), a static aarch64 binary that nix built and pushed to
      the dimos nix cache (R2). `usb_wifi.ts` downloads the pinned build over plain HTTPS (no nix here) and checks its
      hash; GOS gets `/usr/local/libexec/rtl8851bu/rtl8851bu`, `rtl8851bu-go.service`, a root-only
@@ -241,9 +241,9 @@ because it crash-looped without `aos/ctrlmcu-hide-tailscale`).
 
 DimOS Desktop runs `~/.dimos/networking/manager` when it exists, instead of its own NetworkManager code (the contract:
 dimos-desktop's `docs/networking_manager.md`): the phone app's Wi-Fi page shows the dog's connection, its saved networks
-and what's in range, and over Bluetooth only, connects, forgets and reorders. GOS's only Wi-Fi is its USB
-dongle (the phone's Wi-Fi Direct group; both are cards, below), so `gos/networking-manager` (in `install-on-dog` and setup; on its own:
-`m20tool setup-step gos/networking-manager [--revert]`) puts a two-line script there that runs
+and what's in range, and over Bluetooth only, connects, forgets and reorders. GOS's only Wi-Fi is its USB dongle (the
+phone's Wi-Fi Direct group; both are cards, below), so `gos/networking-manager` (in `install-on-dog` and setup; on its
+own: `m20tool setup-step gos/networking-manager [--revert]`) puts a two-line script there that runs
 `m20tool networking-manager`, and that runs the same command on AOS (`ssh user@10.21.31.103` with GOS's key, from
 `gos/user-key`), as root through `sudo -S` for a change. AOS's m20tool must be this version too (`install-on-dog` does
 both).
@@ -276,18 +276,18 @@ product is missing or generic), with `where` (`on AOS`/`on GOS`, shown as is), `
   `internet` with only `rtwlan0`) whose mode and power saving say why they can't change.
 
 The dongle driver's control command this expects (`rtl8851bu ctl <command>`, talking to the running service; tried with
-`/usr/local/libexec/rtl8851bu/rtl8851bu-go`, then `.../rtl8851bu`, then `rtl8851bu` on PATH; a driver whose usage has
-no `ctl` counts as none). Each prints one JSON object and exits 0, else non-zero with a reason as stderr's last line:
+`/usr/local/libexec/rtl8851bu/rtl8851bu-go`, then `.../rtl8851bu`, then `rtl8851bu` on PATH; a driver whose usage has no
+`ctl` counts as none). Each prints one JSON object and exits 0, else non-zero with a reason as stderr's last line:
 
-| command | prints |
-| ------- | ------ |
-| `ctl card` | its card object, as in dimos-desktop's `docs/networking_manager.md` (`bus: "usb"`, `id: usb-<MAC>`) |
-| `ctl status` | as `manager status` (`interface`: the station's `rtwlan1` next to the group, the group's `rtwlan0` in mode `direct`) |
-| `ctl scan` | as `manager scan` |
-| `ctl connect <ssid> [--password-stdin] [--hidden]` | `{"ip": str\|null}` once joined (a failure puts the previous network back); it keeps only the current network's login, to rejoin after a restart (Desktop keeps the list) |
-| `ctl disconnect` | `{}` |
-| `ctl mode <internet\|direct\|both>` | `{}` once the service is back in that mode (it restarts, a few seconds): `direct` hosts the Wi-Fi Direct group (go.json as today), `both` joins and hosts at once on one channel (the group follows the network's) |
-| `ctl power-save <on\|off>` | `{}` |
+| command                                            | prints                                                                                                                                                                                                             |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ctl card`                                         | its card object, as in dimos-desktop's `docs/networking_manager.md` (`bus: "usb"`, `id: usb-<MAC>`)                                                                                                                |
+| `ctl status`                                       | as `manager status` (`interface`: the station's `rtwlan1` next to the group, the group's `rtwlan0` in mode `direct`)                                                                                               |
+| `ctl scan`                                         | as `manager scan`                                                                                                                                                                                                  |
+| `ctl connect <ssid> [--password-stdin] [--hidden]` | `{"ip": str\|null}` once joined (a failure puts the previous network back); it keeps only the current network's login, to rejoin after a restart (Desktop keeps the list)                                          |
+| `ctl disconnect`                                   | `{}`                                                                                                                                                                                                               |
+| `ctl mode <internet\|direct\|both>`                | `{}` once the service is back in that mode (it restarts, a few seconds): `direct` hosts the Wi-Fi Direct group (go.json as today), `both` joins and hosts at once on one channel (the group follows the network's) |
+| `ctl power-save <on\|off>`                         | `{}`                                                                                                                                                                                                               |
 
 ## System commands it runs
 
