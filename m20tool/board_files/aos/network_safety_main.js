@@ -264,7 +264,7 @@ async function startAp(config) {
     return false
 }
 
-/** Saved profiles in range, then open networks, strongest first; both bands; none in `bad`. */
+/** Saved profiles in range (highest priority, then strongest, first), then open networks, strongest first; both bands; none in `bad`. */
 async function candidates(config, bad) {
     const listing = await run(
         ["nmcli", "-t", "-e", "no", "-f", "SIGNAL,FREQ,SECURITY,SSID", "device", "wifi", "list", "ifname", config.iface, "--rescan", shadow ? "no" : "yes"],
@@ -287,14 +287,16 @@ async function candidates(config, bad) {
     for (const name of profiles) {
         const ssid = (await run(["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", name])).out.trim()
         if (strongest.has(ssid)) {
-            saved.push({ ...strongest.get(ssid), profile: name })
+            // the order set from the phone app (Desktop's networking manager), higher first; NetworkManager's 0 unset
+            const priority = Number((await run(["nmcli", "-g", "connection.autoconnect-priority", "connection", "show", name])).out.trim()) || 0
+            saved.push({ ...strongest.get(ssid), profile: name, priority })
             strongest.delete(ssid)
         }
     }
     const open = config.allowOpenNetworks ? [...strongest.values()].filter((network) => network.open) : []
     return noteInput(
         "candidates",
-        [...saved.sort((a, b) => b.signal - a.signal), ...open].filter((network) => !bad.has(network.ssid)),
+        [...saved.sort((a, b) => b.priority - a.priority || b.signal - a.signal), ...open].filter((network) => !bad.has(network.ssid)),
     )
 }
 

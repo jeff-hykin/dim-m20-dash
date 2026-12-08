@@ -2210,6 +2210,24 @@ const switchFiles = (p: Params): FileSpec[] => [
     { path: `${SWITCH_DIR}/config.sh`, content: switchConfig(checkoutOf(p), boardPasswordOf(p)), mode: 0o600 },
 ]
 
+/** where DimOS Desktop (a user service on GOS) looks for a networking manager before its own NetworkManager code */
+export const NETWORKING_MANAGER = "/home/user/.dimos/networking/manager"
+const networkingManagerFiles = (): FileSpec[] => [file(NETWORKING_MANAGER, "gos/networking-manager", 0o755)]
+
+const gosNetworkingManager: BoardStep = {
+    id: "gos/networking-manager",
+    board: "GOS",
+    title:
+        `GOS: DimOS Desktop's networking override at ${NETWORKING_MANAGER} (\`m20tool networking-manager\`: the phone app's Wi-Fi page drives AOS's Wi-Fi over ssh, network-safety still deciding)`,
+    root: false,
+    check: () => Promise.resolve({ todos: filesDiffer(networkingManagerFiles()) }),
+    actions: () => putAll(networkingManagerFiles()),
+    revert: {
+        check: () => Promise.resolve(exists(NETWORKING_MANAGER) ? [`${NETWORKING_MANAGER} is there`] : []),
+        actions: () => [unput(NETWORKING_MANAGER)],
+    },
+}
+
 const gosRustSwitch: BoardStep = {
     id: "gos/rust-switch",
     board: "GOS",
@@ -2372,6 +2390,7 @@ export const STEPS: BoardStep[] = [
     dimosHost("AOS"),
     aosWalkingPolicies,
     gosRustSwitch,
+    gosNetworkingManager,
     wifi,
     usbWifi,
     aosUplink,

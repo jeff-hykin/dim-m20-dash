@@ -1,0 +1,4 @@
+#!/bin/sh
+# DimOS Desktop's networking override (its docs/networking_manager.md): GOS has no Wi-Fi card, the dog's Wi-Fi is
+# AOS's, so m20tool runs each command there over ssh. Written by `m20tool setup-step gos/networking-manager`.
+exec /usr/local/bin/m20tool networking-manager "$@"

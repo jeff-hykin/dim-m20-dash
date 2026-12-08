@@ -31,6 +31,7 @@ case "$args" in
     if [ -n "$conn" ] && [ -n "$FLAKY_EVERY" ] && [ "$conn" != myap50G ] && [ $((shows % FLAKY_EVERY)) -eq 0 ]; then echo "30 (disconnected)"; echo ""; : > $D/conn; exit 0; fi
     if [ -n "$conn" ]; then echo "100 (connected)"; echo "$conn"; else echo "30 (disconnected)"; echo ""; fi ;;
   *"wifi list"*) printf '%b\\n' "\${NS_VISIBLE:-70:5180 MHz::OpenNet\\n50:2412 MHz:WPA2:Locked}" ;;
+  *"-g connection.autoconnect-priority"*) name="\${args#*connection show }"; v="NS_PRIO_\${name//[^A-Za-z0-9]/_}"; echo "\${!v:-0}" ;;
   *"-g 802-11-wireless.ssid"*) name="\${args#*connection show }"; v="NS_SSID_\${name//[^A-Za-z0-9]/_}"; echo "\${!v}" ;;
   *"connection show"*) echo "myap50G:802-11-wireless"; [ -n "$NS_PROFILES" ] && printf '%b\\n' "$NS_PROFILES" ;;
   *"wifi connect"*|*"connection up"*)
@@ -49,7 +50,15 @@ const TAILSCALE = `#!/bin/sh
 if [ "$TS_ONLINE" = 1 ]; then echo '{"BackendState":"Running","Self":{"Online":true}}'; else echo '{"BackendState":"Running","Self":{"Online":false}}'; fi
 `
 
-type Scenario = { name: string; savedMode: string; connectedTo?: string; env: Record<string, string>; seconds: number }
+type Scenario = {
+    name: string
+    savedMode: string
+    connectedTo?: string
+    env: Record<string, string>
+    seconds: number
+    /** a state the script must reach (e.g. the network it should pick) */
+    reaches?: string
+}
 
 const SCENARIOS: Scenario[] = [
     {
@@ -88,6 +97,20 @@ const SCENARIOS: Scenario[] = [
             NS_VISIBLE: "60:5180 MHz:WPA2:dimensional-edge",
         },
         seconds: 20,
+    },
+    {
+        name: "two saved networks: the higher priority one over the stronger",
+        savedMode: "wifiInternet",
+        env: {
+            TS_ONLINE: "1",
+            NS_PROFILES: "near:802-11-wireless\\nfar:802-11-wireless",
+            NS_SSID_near: "NearNet",
+            NS_SSID_far: "FarNet",
+            NS_PRIO_far: "5",
+            NS_VISIBLE: "80:5180 MHz:WPA2:NearNet\\n40:2412 MHz:WPA2:FarNet",
+        },
+        seconds: 12,
+        reaches: "wifiInternet.Soft (FarNet)",
     },
 ]
 
@@ -185,6 +208,9 @@ Deno.test({
         for (const { scenario, sReal, sDry, cReal, cDry } of rows) {
             assert(!sReal.crashed && !sDry.crashed, `${scenario.name}: the script crashed`)
             assert(sReal.states.length >= 2, `${scenario.name}: ${sReal.states.join(" | ")}`)
+            if (scenario.reaches) {
+                assert(sReal.states.some((state) => state.includes(scenario.reaches!)), sReal.states.join(" | "))
+            }
             const real = cReal ? samePrefix(sReal.states, cReal.states) : null
             const dry = cDry ? samePrefix(sDry.states, cDry.states) : null
             const would = cDry ? samePrefix(sDry.would, cDry.would) : null

@@ -861,6 +861,7 @@ export const SETUP_STEPS: { id: string; optIn?: boolean }[] = [
     { id: "gos/all-cores" },
     { id: "aos/camera-cores" },
     ...DIMOS_HOST_STEPS.map((id) => ({ id })),
+    { id: "gos/networking-manager" },
 ]
 export const setupStepTitle = (id: string) =>
     id === "nos/chrony"
@@ -982,25 +983,34 @@ export async function attempt(step: Step, dryRun: boolean, run: Run, failed: str
     return !step.critical
 }
 
-/** m20tool + docs on GOS and AOS (install-on-dog) */
+/** m20tool + docs on GOS and AOS (install-on-dog), then Desktop's networking override on GOS (it runs both m20tools) */
 export function installSteps(dog: Dog): Step[] {
-    return [dog.gos, dog.aos].flatMap((board) => {
-        const name = board.name.toLowerCase()
-        return [
-            boardStepOf(
-                board,
-                `${name}/self-install`,
-                `${board.name}: m20tool (/usr/local/bin/m20tool)`,
-                () => ({}),
-            ),
-            boardStepOf(
-                board,
-                `${name}/docs`,
-                `${board.name}: docs for people and agents (~/readme/README.md, ~/AGENTS.md, ~/CLAUDE.local.md)`,
-                () => ({}),
-            ),
-        ]
-    })
+    const networking = boardStepOf(
+        dog.gos,
+        "gos/networking-manager",
+        stepById("gos/networking-manager")!.title,
+        () => ({}),
+    )
+    return [
+        ...[dog.gos, dog.aos].flatMap((board) => {
+            const name = board.name.toLowerCase()
+            return [
+                boardStepOf(
+                    board,
+                    `${name}/self-install`,
+                    `${board.name}: m20tool (/usr/local/bin/m20tool)`,
+                    () => ({}),
+                ),
+                boardStepOf(
+                    board,
+                    `${name}/docs`,
+                    `${board.name}: docs for people and agents (~/readme/README.md, ~/AGENTS.md, ~/CLAUDE.local.md)`,
+                    () => ({}),
+                ),
+            ]
+        }),
+        networking,
+    ]
 }
 
 /** what every board step needs first: m20tool there (installed at this version, else a temporary copy in /tmp) */

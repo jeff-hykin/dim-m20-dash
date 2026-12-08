@@ -95,8 +95,9 @@ Only two things are stable: being on the internet, or someone being connected. E
   Nobody → Wi-Fi Internet Discovery. It errs towards "nobody": a missed user can still get back in within the next
   15 min window. 3 hotspot failures (failed starts or drops; a stable 15 min clears the count) → Wi-Fi Internet
   Discovery, so a broken or flapping hotspot alternates with Wi-Fi tries instead of looping.
-- **Discovery (15 min):** takes the hotspot down, scans both bands, and tries saved networks in range first, then
-  open ones, strongest first. A join must stay up 60 s; Wi-Fi Internet also needs internet (Tailscale online /
+- **Discovery (15 min):** takes the hotspot down, scans both bands, and tries saved networks in range first (highest
+  `connection.autoconnect-priority` first, the order the phone app sets, then strongest), then open ones, strongest
+  first. A join must stay up 60 s; Wi-Fi Internet also needs internet (Tailscale online /
   `tailscale ping`). A network that fails is marked bad for the rest of this Discovery. Success → Soft. Out of
   time, or no good candidates left → the next mode down: Wi-Fi Internet → Wi-Fi No Internet → AP.
 - **Soft:** 30 min without trouble → Hard. Trouble (link lost, or for Wi-Fi Internet a failed 15 min internet

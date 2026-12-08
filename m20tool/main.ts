@@ -26,6 +26,7 @@ import {
     Link,
     restartAosService,
 } from "./robot.ts"
+import { networkingManager } from "./networking.ts"
 import { cleanupRunners, findDog, installSteps, prepare, runStep, setup, setupStep } from "./setup.ts"
 import { boardStep } from "./board_step.ts"
 import { DIMOS_CHECKOUT, hostParamsFrom } from "./dimos_host.ts"
@@ -439,6 +440,9 @@ for (const [name, info] of Object.entries(COMMANDS)) {
 if (Deno.args[0] === "board-step") {
     // what setup runs on a board (board_step.ts); not for people
     Deno.exit(await boardStep(Deno.args.slice(1)))
+} else if (Deno.args[0] === "networking-manager") {
+    // DimOS Desktop's networking override on GOS runs this (networking.ts); not for people
+    Deno.exit(await networkingManager(Deno.args.slice(1)))
 } else if (Deno.args.length === 1 && ["--help", "-h"].includes(Deno.args[0])) {
     console.log(HELP)
 } else if (Deno.args.length === 1 && ["--version", "-V"].includes(Deno.args[0])) {

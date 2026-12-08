@@ -19,7 +19,7 @@ direct cable.
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `m20tool help`                                     | boards, addresses, passwords (and their overrides), ways in, AP mode vs Wi-Fi                                                                                                                            |
 | `m20tool setup [--dry-run] [--skip <id>]`          | set a dog up from a laptop (below); asks for the Wi-Fi to join first                                                                                                                                     |
-| `m20tool install-on-dog [--dry-run]`               | install this m20tool and the docs on GOS and AOS                                                                                                                                                         |
+| `m20tool install-on-dog [--dry-run]`               | install this m20tool and the docs on GOS and AOS, and Desktop's networking override on GOS (below)                                                                                                       |
 | `m20tool setup-step [<id>] [--revert] [--dry-run]` | one setup step on its own (check first), or undo it; no id lists them (below)                                                                                                                            |
 | `m20tool status`                                   | motion state, gait, usage mode, charge, battery, errors (read-only)                                                                                                                                      |
 | `m20tool battery`                                  | both battery packs and the charge state (read-only)                                                                                                                                                      |
@@ -125,7 +125,8 @@ the later ones need stops it: this computer's key on GOS / AOS, and network-safe
      `deno run -A scripts/push_prebuilt.ts` in rtl8851bu_mac prints the three pins for `usb_wifi.ts`.
    - GOS's uplink through AOS's Wi-Fi (`aos-uplink`), once AOS has internet.
    - the dimos Hosts on GOS, AOS and NOS ([below](#the-dimos-hosts)), once GOS has internet.
-   - m20tool itself on GOS and AOS (`/usr/local/bin/m20tool`, `~/.local/bin/m20`).
+   - m20tool itself on GOS and AOS (`/usr/local/bin/m20tool`, `~/.local/bin/m20`), then DimOS Desktop's networking
+     override on GOS ([below](#desktops-wi-fi-page-gosnetworking-manager)).
 4. Prints the dog's addresses and logins as an `~/.ssh/config` block.
 
 The Wi-Fi password never shows: plans, dry runs, logs and errors print `********`, and it reaches AOS only over ssh's
@@ -230,6 +231,28 @@ run on GOS over ssh.
 dimos's rust-mode test (`onboard/rust_mode_test/rust_mode_test.sh`) stopped, plus ctrlmcu (the test left it alone only
 because it crash-looped without `aos/ctrlmcu-hide-tailscale`).
 
+## Desktop's Wi-Fi page (gos/networking-manager)
+
+DimOS Desktop runs `~/.dimos/networking/manager` when it exists, instead of its own NetworkManager code (the contract:
+dimos-desktop's `docs/networking_manager.md`): the phone app's Wi-Fi page shows the dog's connection, its saved networks
+and what's in range, and over Bluetooth only, connects, forgets and reorders. GOS has no Wi-Fi card (its USB dongle is a
+fixed fallback), so `gos/networking-manager` (in `install-on-dog` and setup; on its own:
+`m20tool setup-step gos/networking-manager [--revert]`) puts a two-line script there that runs
+`m20tool networking-manager`, and that runs the same command on AOS (`ssh user@10.21.31.103` with GOS's key, from
+`gos/user-key`), as root through `sudo -S` for a change. AOS's m20tool must be this version too (`install-on-dog` does
+both).
+
+- `status`, `list`, `scan` only read (`nmcli`, `tailscale status` for internet, as network-safety judges it); `scan`
+  lists what NetworkManager already has and asks for a fresh scan for next time, never while AOS hosts the hotspot.
+- `connect <ssid>` saves the login (autoconnect off, like every saved network: network-safety alone decides), then, in
+  its own systemd unit (`m20tool-networking-connect`, so a dropped ssh can't leave it half done), stops network-safety
+  (its ExecStopPost puts the hotspot up), brings the network up, and always starts network-safety again: it keeps a
+  Wi-Fi link it finds at start, and falls back as always. On failure the new login is removed (or the old password put
+  back) and the previous network brought back up. The password goes over ssh's stdin into a 0600 file the root copy
+  reads and deletes, then nmcli's stdin, never a command line.
+- `forget` deletes the saved profiles for that SSID (never the hotspot's); `priority` sets
+  `connection.autoconnect-priority`, the order network-safety's Discovery now tries saved networks in (then signal).
+
 ## System commands it runs
 
 Everything that Deno can do itself (files, backups, edits, the managed doc blocks, unpacking the Tailscale tarball,
@@ -270,6 +293,10 @@ The services setup installs run their own commands (unchanged from the hand-buil
 `systemctl restart
 phc2sys`), network-safety (`nmcli`, `iw`, `tailscale`, the vendor's `ap_start.sh`).
 
+For Desktop's networking override (`m20tool networking-manager`): on GOS, `ssh` to AOS; on AOS, `nmcli` (reads,
+`device wifi rescan`, `connection add` / `modify` / `edit` / `up` / `delete`), `tailscale status --json`, `sudo -S`,
+`systemd-run --wait`, and `systemctl is-active` / `stop` / `start network-safety`.
+
 ## Develop
 
 - `deno task m20tool <args>` runs it from source; `deno task test` includes `m20tool/robot_test.ts` (every robot command
@@ -277,6 +304,9 @@ phc2sys`), network-safety (`nmcli`, `iw`, `tailscale`, the vendor's `ap_start.sh
   boards' systemd: order, persistence, idempotence, the robot check) and `m20tool/vendor_setup_test.ts` (the robot's own
   steps and their reverts against fake boards; chrony against the live dog's three chrony.conf files, the Deno edit and
   NOS's sh giving the same file) and `m20tool/dimos_host_test.ts` (the Host units, NOS's vendor vs rust mode unit, and
-  stage + sync + units against fake GOS / AOS / NOS: real git, fake git-lfs / uv / rsync / ssh, three runs idempotent).
+  stage + sync + units against fake GOS / AOS / NOS: real git, fake git-lfs / uv / rsync / ssh, three runs idempotent)
+  and `m20tool/networking_test.ts` (Desktop's networking override from GOS over a fake ssh to a fake AOS: nmcli,
+  network-safety's systemctl, systemd-run; the password never on a command line, a failed join puts the old network
+  back).
 - `deno task m20tool-build` compiles all four targets into `m20tool/dist/`; `deno run -A m20tool/build.ts --release`
   also uploads them to the GitHub release `m20tool-v<VERSION>` (version: `dog.ts`, `install.sh`).
