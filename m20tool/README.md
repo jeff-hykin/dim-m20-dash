@@ -235,8 +235,8 @@ because it crash-looped without `aos/ctrlmcu-hide-tailscale`).
 
 DimOS Desktop runs `~/.dimos/networking/manager` when it exists, instead of its own NetworkManager code (the contract:
 dimos-desktop's `docs/networking_manager.md`): the phone app's Wi-Fi page shows the dog's connection, its saved networks
-and what's in range, and over Bluetooth only, connects, forgets and reorders. GOS has no Wi-Fi card (its USB dongle is a
-fixed fallback), so `gos/networking-manager` (in `install-on-dog` and setup; on its own:
+and what's in range, and over Bluetooth only, connects, forgets and reorders. GOS's only Wi-Fi is its USB
+dongle (the phone's Wi-Fi Direct group; both are cards, below), so `gos/networking-manager` (in `install-on-dog` and setup; on its own:
 `m20tool setup-step gos/networking-manager [--revert]`) puts a two-line script there that runs
 `m20tool networking-manager`, and that runs the same command on AOS (`ssh user@10.21.31.103` with GOS's key, from
 `gos/user-key`), as root through `sudo -S` for a change. AOS's m20tool must be this version too (`install-on-dog` does
@@ -252,6 +252,34 @@ both).
   reads and deletes, then nmcli's stdin, never a command line.
 - `forget` deletes the saved profiles for that SSID (never the hotspot's); `priority` sets
   `connection.autoconnect-priority`, the order network-safety's Discovery now tries saved networks in (then signal).
+
+Cards: `cards` lists two ordinary cards, AOS's wlan0 first (the dog's internet; Desktop uses the first by default), then
+GOS's RTL8851BU dongle when it's there (`/run/rtl8851bu.go.json` or `rtwlan0`). Desktop isn't told one is on another
+board. Each is named and id'd as Desktop would: AOS's (an RTL8821CU on USB) is `USB Wi-Fi (RTL8821CU)`,
+`usb-<its MAC>`; the dongle `USB Wi-Fi (RTL8851BU)`, `usb-<its MAC>` (go.json's `bssid`). Every other command takes
+`--card <id>`: the dongle's go to its driver, the rest to AOS as above.
+
+- AOS's card: bus and driver from AOS's sysfs, link speed, band and channel from NetworkManager's in-use network, power
+  saving from `iw dev wlan0 get power_save`. `power-save on|off` sets it now with `iw` and on the active profile
+  (`802-11-wireless.powersave`) for next time. Its mode is `internet` only (`mode` says why to anything else).
+- The dongle: saved networks are Desktop's (its shared logins): `list` is empty, `forget`/`priority` do nothing here.
+  `status`, `scan`, `connect`, `mode`, `power-save` go to the driver's control command below (the passphrase on its
+  stdin). A driver without it (before the sta_go_concurrent build) still shows as a card from go.json (`direct`, or
+  `internet` with only `rtwlan0`) whose mode and power saving say why they can't change.
+
+The dongle driver's control command this expects (`rtl8851bu ctl <command>`, talking to the running service; tried with
+`/usr/local/libexec/rtl8851bu/rtl8851bu-go`, then `.../rtl8851bu`, then `rtl8851bu` on PATH; a driver whose usage has
+no `ctl` counts as none). Each prints one JSON object and exits 0, else non-zero with a reason as stderr's last line:
+
+| command | prints |
+| ------- | ------ |
+| `ctl card` | its card object, as in dimos-desktop's `docs/networking_manager.md` (`bus: "usb"`, `id: usb-<MAC>`) |
+| `ctl status` | as `manager status` (`interface: "rtwlan0"`) |
+| `ctl scan` | as `manager scan` |
+| `ctl connect <ssid> [--password-stdin] [--hidden]` | `{"ip": str\|null}`; it keeps no logins (the passphrase comes each time) |
+| `ctl disconnect` | `{}` |
+| `ctl mode <internet\|direct\|both>` | `{}`: `direct` hosts the Wi-Fi Direct group (go.json as today), `both` joins and hosts at once |
+| `ctl power-save <on\|off>` | `{}` |
 
 ## System commands it runs
 

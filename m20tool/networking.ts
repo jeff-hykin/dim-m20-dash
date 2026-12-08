@@ -1,12 +1,5 @@
-// `m20tool networking-manager`: DimOS Desktop's networking override on GOS (~/.dimos/networking/manager runs it; the
-// contract is dimos-desktop's docs/networking_manager.md). GOS has no Wi-Fi card: the dog's Wi-Fi is AOS's wlan0, so
-// on GOS this runs the same command on AOS over ssh, and on AOS (--local) it reads and drives NetworkManager there
-// beside network-safety, which keeps deciding (saved networks never autoconnect; the hotspot fallback stays).
-//   status | list | scan                      anyone, read-only: one JSON object on stdout
-//   connect <ssid> [--password-stdin] [--hidden] | forget <ssid> | priority <ssid> <n>    as root on AOS (sudo -S)
-// A failure exits non-zero with a plain reason as the last stderr line. The Wi-Fi password only ever travels on stdin
-// (ssh's, then a 0600 file the root copy reads and deletes at once, then nmcli's edit mode), never a command line.
-import { readText } from "./board.ts"
+// `m20tool networking-manager`: DimOS Desktop's networking override on GOS, AOS's Wi-Fi and GOS's dongle as two cards (README: Desktop's Wi-Fi page)
+import { at, exists, readText } from "./board.ts"
 import { AOS_IP, BOARD_PASSWORD, USER } from "./dog.ts"
 import { compiled } from "./install.ts"
 import { type Board, run as onBoard } from "./remote.ts"
@@ -15,15 +8,31 @@ import { type Board, run as onBoard } from "./remote.ts"
 const NETWORK_SAFETY_CONFIG = "/home/user/readme/network_safety/config.json"
 /** one connect at a time, and one that outlives a dropped ssh (it always restarts network-safety) */
 const CONNECT_UNIT = "m20tool-networking-connect"
+/** where the dongle's driver writes its Wi-Fi Direct group (rtl8851bu go mode) */
+const DONGLE_GO_STATE = "/run/rtl8851bu.go.json"
+/** the dongle's tun interface in run (client) mode */
+const DONGLE_TUN = "rtwlan0"
+/** the dongle's driver binaries, the running go service's first (`rtl8851bu` on PATH last) */
+const DONGLE_BINARIES = ["/usr/local/libexec/rtl8851bu/rtl8851bu-go", "/usr/local/libexec/rtl8851bu/rtl8851bu"]
+const NO_CTL = "the rtl8851bu driver here has no control command yet (needs the sta_go_concurrent build)"
 export const USAGE =
-    "usage: manager status | list | scan | connect <ssid> [--password-stdin] [--hidden] | forget <ssid> | priority <ssid> <n>"
+    "usage: manager cards | status | list | scan | connect <ssid> [--password-stdin] [--hidden] | forget <ssid> | priority <ssid> <n> | mode <internet|direct|both> | power-save <on|off>  [--card <id>]"
 
 const AOS: Board = { name: "AOS", target: `${USER}@${AOS_IP}`, sharedAddress: true }
 
 /** a reason for the person holding the phone */
 class Refused extends Error {}
 
-type Params = { command: string; ssid?: string; password?: string; hidden?: boolean; priority?: number }
+type Params = {
+    command: string
+    card?: string
+    ssid?: string
+    password?: string
+    hidden?: boolean
+    priority?: number
+    mode?: string
+    on?: boolean
+}
 
 const decoder = new TextDecoder()
 const lastLine = (text: string) => text.split("\n").map((line) => line.trim()).filter(Boolean).pop() ?? ""
@@ -465,31 +474,200 @@ async function priority(p: Params) {
     return {}
 }
 
-const WRITES = ["connect", "forget", "priority"]
+const WRITES = ["connect", "forget", "priority", "power-save"]
 
 /** argv -> the request; null: not a valid one */
-export function parse(args: string[]): Params | null {
+export function parse(argv: string[]): Params | null {
+    const args = [...argv]
+    const at = args.indexOf("--card")
+    let card: string | undefined
+    if (at >= 0) {
+        card = args.splice(at, 2)[1]
+        if (!card) {
+            return null
+        }
+    }
     const words = args.filter((arg) => !arg.startsWith("--"))
     const flags = args.filter((arg) => arg.startsWith("--"))
     const [command, ssid, n] = words
     const known = (allowed: string[]) => flags.every((flag) => allowed.includes(flag))
-    if (["status", "list", "scan"].includes(command) && words.length === 1 && known([])) {
+    if (command === "cards" && words.length === 1 && known([]) && card === undefined) {
         return { command }
     }
+    if (["status", "list", "scan"].includes(command) && words.length === 1 && known([])) {
+        return { command, card }
+    }
     if (command === "connect" && words.length === 2 && known(["--password-stdin", "--hidden"])) {
-        return { command, ssid, hidden: flags.includes("--hidden") }
+        return { command, card, ssid, hidden: flags.includes("--hidden") }
     }
     if (command === "forget" && words.length === 2 && known([])) {
-        return { command, ssid }
+        return { command, card, ssid }
     }
     if (command === "priority" && words.length === 3 && known([]) && /^-?\d+$/.test(n)) {
-        return { command, ssid, priority: Number(n) }
+        return { command, card, ssid, priority: Number(n) }
+    }
+    if (command === "mode" && words.length === 2 && known([]) && ["internet", "direct", "both"].includes(ssid)) {
+        return { command, card, mode: ssid }
+    }
+    if (command === "power-save" && words.length === 2 && known([]) && ["on", "off"].includes(ssid)) {
+        return { command, card, on: ssid === "on" }
     }
     return null
 }
 
+const basename = (path: string) => path.split("/").filter(Boolean).pop() ?? ""
+/** where a sysfs link points, by its last part (the bus or driver name); null when there's no such link */
+function linkName(path: string): string | null {
+    try {
+        return basename(Deno.realPathSync(at(path)))
+    } catch {
+        return null
+    }
+}
+
+/** a band and channel from a frequency in MHz */
+export function bandOf(mhz: number): string | null {
+    return mhz >= 5925 ? "6 GHz" : mhz >= 4900 ? "5 GHz" : mhz >= 2400 ? "2.4 GHz" : null
+}
+
+/** the in-use network's channel, frequency and rate from nmcli's cached list */
+async function link(iface: string) {
+    const out = await nmcli([
+        "-t",
+        "-e",
+        "yes",
+        "-f",
+        "IN-USE,CHAN,FREQ,RATE",
+        "device",
+        "wifi",
+        "list",
+        "ifname",
+        iface,
+        "--rescan",
+        "no",
+    ]).catch(() => "")
+    const [, chan = "", freq = "", rate = ""] =
+        out.split("\n").map(terseFields).find(([inUse]) => inUse.trim() === "*") ?? []
+    const mhz = parseInt(freq)
+    return {
+        link_mbps: parseInt(rate) || null,
+        band: mhz ? bandOf(mhz) : null,
+        channel: parseInt(chan) || null,
+    }
+}
+
+/** `iw dev <iface> get power_save`: true/false, or why it can't be read */
+async function powerSave(iface: string): Promise<boolean | string> {
+    const result = await run(["iw", "dev", iface, "get", "power_save"])
+    if (result.code === 127) {
+        return "iw isn't installed (it reads power saving)"
+    }
+    const said = /Power save:\s*(on|off)/i.exec(result.stdout)
+    return said ? said[1].toLowerCase() === "on" : `iw can't read ${iface}'s power saving: ${lastLine(result.stderr)}`
+}
+
+/** whether this card's driver can be a P2P group owner (`iw phy`) */
+async function canHostDirect(iface: string): Promise<boolean> {
+    const phy = (readText(`/sys/class/net/${iface}/phy80211/name`) ?? "").trim()
+    if (!phy) {
+        return false
+    }
+    const { stdout } = await run(["iw", "phy", phy, "info"])
+    const after = (stdout.split("Supported interface modes:")[1] ?? "").split("\n").slice(1)
+    const end = after.findIndex((line) => !/^\s*\*/.test(line))
+    return (end < 0 ? after : after.slice(0, end)).some((line) => /\*\s*P2P-GO\s*$/.test(line))
+}
+
+const AOS_MODE_REASON = "this card only joins networks (its hotspot is network-safety's fallback, not Wi-Fi Direct)"
+
+/** a chipset from a driver's name (rtl8821cu -> RTL8821CU), else the driver */
+export const chipsetOf = (driver: string | null) => driver && /^rtl\w+$/i.test(driver) ? driver.toUpperCase() : driver
+
+/** a card's id: its bus and MAC address (the contract's stable id), else bus and interface */
+export const cardId = (bus: string, mac: string | null, iface: string) =>
+    `${bus}-${mac ? mac.replaceAll(":", "").toLowerCase() : iface}`
+
+/** a card's name as Desktop would give it */
+export const cardName = (bus: string, chipset: string | null) =>
+    bus === "usb" ? `USB Wi-Fi${chipset ? ` (${chipset})` : ""}` : "Built-in Wi-Fi"
+
+/** AOS's card's id (GOS sends everything that isn't the dongle's here, and this checks it) */
+function aosCardId(iface: string) {
+    const sys = `/sys/class/net/${iface}`
+    const known = linkName(`${sys}/device/subsystem`)
+    const bus = known && ["usb", "pci", "sdio", "platform"].includes(known) ? known : "other"
+    return { bus, id: cardId(bus, (readText(`${sys}/address`) ?? "").trim() || null, iface) }
+}
+
+/** AOS's Wi-Fi card (the contract's card object; nothing says it's on another board) */
+async function aosCard() {
+    const { iface, apConnection } = safety()
+    const sys = `/sys/class/net/${iface}`
+    const { bus, id } = aosCardId(iface)
+    const driver = linkName(`${sys}/device/driver`)
+    const now = await wlan(iface)
+    const hotspot = now.connected && now.connection === apConnection
+    const client = now.connected && !hotspot && !!now.connection
+    const [ssid] = client ? await fields(now.connection, ["802-11-wireless.ssid"]).catch(() => [now.connection]) : [""]
+    const power = await powerSave(iface)
+    const direct = await canHostDirect(iface)
+    const chipset = chipsetOf(driver)
+    return {
+        id,
+        name: cardName(bus, chipset),
+        interface: iface,
+        bus,
+        driver,
+        chipset,
+        mac: (readText(`${sys}/address`) ?? "").trim() || null,
+        connected: client,
+        ssid: client ? ssid || now.connection : null,
+        ...(now.connected ? await link(iface) : { link_mbps: null, band: null, channel: null }),
+        modes: direct ? ["internet", "direct", "both"] : ["internet"],
+        mode: "internet",
+        mode_settable: false,
+        mode_reason: AOS_MODE_REASON,
+        power_save: typeof power === "boolean" ? power : null,
+        power_save_settable: typeof power === "boolean" && now.connected,
+        power_save_reason: typeof power === "string" ? power : now.connected ? null : `${iface} isn't up`,
+    }
+}
+
+/** power saving on AOS's card (root): now with iw, and on its active profile for the next time it comes up */
+async function setPowerSave(p: Params) {
+    const { iface } = safety()
+    const now = await wlan(iface)
+    if (!now.connected || !now.connection) {
+        throw new Refused(`${iface} isn't up`)
+    }
+    const set = await run(["iw", "dev", iface, "set", "power_save", p.on ? "on" : "off"])
+    if (set.code !== 0) {
+        throw new Refused(set.code === 127 ? "iw isn't installed (it sets power saving)" : `iw: ${lastLine(set.stderr)}`)
+    }
+    // NetworkManager's 802-11-wireless.powersave: 3 enable, 2 disable
+    await nmcli(["connection", "modify", now.connection, "802-11-wireless.powersave", p.on ? "3" : "2"])
+    return {}
+}
+
+async function setMode(p: Params) {
+    if (p.mode !== "internet") {
+        throw new Refused(AOS_MODE_REASON)
+    }
+    return {}
+}
+
 async function perform(p: Params): Promise<unknown> {
+    const { iface } = safety()
+    if (p.card !== undefined && p.card !== aosCardId(iface).id) {
+        throw new Refused(`no Wi-Fi card ${p.card} here`)
+    }
     switch (p.command) {
+        case "cards":
+            return { cards: [await aosCard()] }
+        case "mode":
+            return await setMode(p)
+        case "power-save":
+            return await setPowerSave(p)
         case "status":
             return await status()
         case "list":
@@ -586,33 +764,145 @@ async function local(args: string[]): Promise<number> {
     }
 }
 
-/** GOS's side: the same command on AOS, the password on ssh's stdin */
-async function onAos(args: string[]): Promise<number> {
-    if (!parse(args)) {
-        console.error(USAGE)
-        return 2
+/** the dongle's driver answering `ctl <args>` (stdin: a passphrase), or null when no driver here has the command */
+async function ctl(args: string[], stdin?: string): Promise<Record<string, unknown> | null> {
+    const binaries = [...DONGLE_BINARIES.filter((path) => exists(path)).map(at), "rtl8851bu"]
+    for (const binary of binaries) {
+        const result = await run([binary, "ctl", ...args], stdin)
+        const said = `${result.stdout}\n${result.stderr}`
+        // missing, or a driver from before ctl (its usage lists no ctl; it exits before touching the radio)
+        if (result.code === 127 || (/usage: rtl8851bu/.test(said) && !/\bctl\b/.test(said.split("usage:")[1]))) {
+            continue
+        }
+        if (result.code !== 0) {
+            throw new Refused(lastLine(result.stderr) || lastLine(result.stdout) || `rtl8851bu ctl exit ${result.code}`)
+        }
+        try {
+            return JSON.parse(result.stdout)
+        } catch {
+            throw new Refused(`rtl8851bu ctl ${args[0]} didn't print one JSON object`)
+        }
     }
-    const stdinText = args.includes("--password-stdin")
-        ? (await new Response(Deno.stdin.readable).text()).split("\n")[0] + "\n"
-        : ""
+    return null
+}
+
+/** GOS's RTL8851BU dongle as a card, or null when there's none: from its driver's ctl, else what's readable */
+export async function dongleCard(): Promise<Record<string, unknown> | null> {
+    const goUp = exists(DONGLE_GO_STATE)
+    if (!goUp && !exists(`/sys/class/net/${DONGLE_TUN}`)) {
+        return null
+    }
+    const answered = await ctl(["card"])
+    if (answered) {
+        return answered
+    }
+    let go: { bssid?: string; interface?: string; freq?: number; channel?: number } = {}
+    try {
+        go = JSON.parse(readText(DONGLE_GO_STATE) ?? "{}")
+    } catch {
+        // half-written: what's left is still a card
+    }
+    const mode = goUp ? "direct" : "internet"
+    return {
+        id: cardId("usb", go.bssid ?? null, go.interface ?? DONGLE_TUN),
+        name: cardName("usb", "RTL8851BU"),
+        interface: go.interface ?? DONGLE_TUN,
+        bus: "usb",
+        driver: "rtl8851bu",
+        chipset: "RTL8851BU",
+        mac: go.bssid ?? null,
+        connected: false,
+        ssid: null,
+        link_mbps: null,
+        band: go.freq ? bandOf(go.freq) : null,
+        channel: go.channel ?? null,
+        modes: [mode],
+        mode,
+        mode_settable: false,
+        mode_reason: NO_CTL,
+        power_save: null,
+        power_save_settable: false,
+        power_save_reason: NO_CTL,
+    }
+}
+
+/** a command for the dongle: saved networks are Desktop's (its shared logins), the rest its driver's */
+async function onDongle(p: Params): Promise<unknown> {
+    if (p.command === "list") {
+        return { known: [] }
+    }
+    if (p.command === "forget" || p.command === "priority") {
+        // the driver keeps no logins: forgetting or reordering is Desktop's
+        return {}
+    }
+    const args = p.command === "connect"
+        ? ["connect", p.ssid ?? "", ...(p.password ? ["--password-stdin"] : []), ...(p.hidden ? ["--hidden"] : [])]
+        : p.command === "mode"
+        ? ["mode", p.mode ?? ""]
+        : p.command === "power-save"
+        ? ["power-save", p.on ? "on" : "off"]
+        : [p.command]
+    const answer = await ctl(args, p.password ? `${p.password}\n` : undefined)
+    if (!answer) {
+        throw new Refused(NO_CTL)
+    }
+    return answer
+}
+
+/** the same command on AOS, the password on ssh's stdin: its exit code, stdout and stderr */
+async function onAos(args: string[], stdinText: string) {
     const command = ["m20tool", "networking-manager", "--local", ...args].map(quote).join(" ")
     const result = await onBoard(AOS, command, { stdinText })
-    if (result.stdout) {
-        console.log(result.stdout)
-    }
     if (result.code === 255) {
-        console.error(`can't reach AOS (${AOS_IP}) over ssh: ${lastLine(result.stderr) || "no answer"}`)
-        return 1
+        return { code: 1, stdout: "", stderr: `can't reach AOS (${AOS_IP}) over ssh: ${lastLine(result.stderr) || "no answer"}` }
     }
     if (result.code === 127 || (result.code === 2 && !result.stderr.includes("usage: manager"))) {
         // no m20tool there, or one from before networking-manager (its CLI says "unknown command")
-        console.error("AOS's m20tool is missing or too old for this: run m20tool install-on-dog")
+        return { code: 1, stdout: "", stderr: "AOS's m20tool is missing or too old for this: run m20tool install-on-dog" }
+    }
+    return result
+}
+
+/** GOS's side: AOS's card's commands go there, the dongle's to its driver; cards lists both, AOS's first */
+async function gos(args: string[]): Promise<number> {
+    const p = parse(args)
+    if (!p) {
+        console.error(USAGE)
+        return 2
+    }
+    const password = args.includes("--password-stdin")
+        ? (await new Response(Deno.stdin.readable).text()).split("\n")[0].replace(/\r$/, "")
+        : ""
+    const said = (result: { code: number; stdout: string; stderr: string }) => {
+        if (result.stdout) {
+            console.log(result.stdout)
+        }
+        if (result.stderr) {
+            console.error(result.stderr)
+        }
+        return result.code
+    }
+    try {
+        if (p.command === "cards") {
+            const aos = await onAos(["cards"], "")
+            if (aos.code !== 0) {
+                return said(aos)
+            }
+            const dongle = await dongleCard()
+            const cards = [...JSON.parse(aos.stdout).cards, ...(dongle ? [dongle] : [])]
+            console.log(JSON.stringify({ cards }))
+            return 0
+        }
+        const dongle = p.card === undefined ? null : await dongleCard()
+        if (dongle && p.card === dongle.id) {
+            console.log(JSON.stringify(await onDongle({ ...p, password })))
+            return 0
+        }
+        return said(await onAos(args, password ? `${password}\n` : ""))
+    } catch (error) {
+        console.error(error instanceof Refused ? error.message : `unexpected: ${(error as Error).message}`)
         return 1
     }
-    if (result.stderr) {
-        console.error(result.stderr)
-    }
-    return result.code
 }
 
 /** `m20tool networking-manager [--local] <command>` */
@@ -622,5 +912,5 @@ export async function networkingManager(args: string[]): Promise<number> {
         args.splice(at, 1)
         return await local(args)
     }
-    return await onAos(args)
+    return await gos(args)
 }

@@ -32,7 +32,7 @@ case "$1 $2" in
       grep -q "^$f=" "$S/profiles/$3" && { if [ $get = 1 ]; then echo "$v"; else echo "$f:$v"; fi; }; done;;
   "device wifi")
     if [ "$3" = rescan ]; then exit 0; fi
-    cat $S/visible;;
+    if [[ $fields == IN-USE* ]]; then cat $S/inuse 2>/dev/null; else cat $S/visible; fi;;
   "connection add")
     shift 2; name=""; ssid=""; extra=()
     while [ $# -gt 0 ]; do case "$1" in con-name) name=$2; shift 2;; ssid) ssid=$2; shift 2;; type|ifname) shift 2;;
@@ -73,6 +73,32 @@ exec "$@"
 const TAILSCALE = `#!/bin/sh
 echo '{"BackendState":"Running","Self":{"Online":true}}'
 `
+// iw: power saving in $FAKE/powersave, a phy that can't be a P2P group owner
+const IW = `#!/bin/bash
+echo "iw $*" >> $FAKE/log
+case "$1 $3" in
+  "dev get") echo "Power save: $(cat $FAKE/powersave)";;
+  "dev set") echo "$5" > $FAKE/powersave;;
+  "phy info") printf 'Wiphy phy0\\n\\tSupported interface modes:\\n\\t\\t * managed\\n\\t\\t * AP\\n\\tBand 1:\\n';;
+esac
+`
+// a dongle driver from before ctl: its usage, nothing else (it exits before touching the radio)
+const OLD_DRIVER = `#!/bin/sh
+echo "rtl8851bu $*" >> $FAKE/log
+echo "usage: rtl8851bu <scan|connect|run|bench|go> [--config FILE]" >&2; exit 1
+`
+// a dongle driver with ctl, its own one card
+const CTL_DRIVER = `#!/bin/bash
+echo "rtl8851bu $*" >> $FAKE/log
+[ "$1" = ctl ] || exit 1
+case "$2" in
+  card) echo '{"id": "usb-90de8062b445", "name": "USB Wi-Fi (RTL8851BU)", "bus": "usb", "modes": ["internet", "direct", "both"], "mode": "both", "mode_settable": true, "power_save": false, "power_save_settable": true}';;
+  status) echo '{"connected": true, "internet": null, "kind": "wifi", "ssid": "lab", "ip": "10.0.0.20", "interface": "rtwlan0"}';;
+  connect) read pw; echo "$pw" > $FAKE/dongle_pw; echo '{"ip": "10.0.0.20"}';;
+  mode|power-save) echo '{}';;
+  *) echo "unknown $2" >&2; exit 2;;
+esac
+`
 // GOS -> AOS: the remote command runs here, as on AOS
 const SSH = `#!/bin/bash
 echo "ssh $*" >> $FAKE/log
@@ -96,12 +122,25 @@ function fake(conn: string, profiles: Record<string, string[]>, visible: string[
     bin("systemd-run", SYSTEMD_RUN)
     bin("tailscale", TAILSCALE)
     bin("ssh", SSH)
+    bin("iw", IW)
     bin("m20tool", `#!/bin/sh\nexec ${Deno.execPath()} run -A --unstable-net ${MAIN} "$@"\n`)
     Deno.writeTextFileSync(`${state}/conn`, `${conn}\n`)
     Deno.writeTextFileSync(`${state}/ns`, "active\n")
     Deno.writeTextFileSync(`${state}/log`, "")
     Deno.writeTextFileSync(`${state}/edits`, "")
     Deno.writeTextFileSync(`${state}/visible`, visible.join("\n") + "\n")
+    Deno.writeTextFileSync(`${state}/inuse`, " :36:5180 MHz:270 Mbit/s\n*:128:5640 MHz:270 Mbit/s\n")
+    Deno.writeTextFileSync(`${state}/powersave`, "off\n")
+    // AOS's wlan0 in sysfs: a USB interface the rtl8821cu driver runs
+    const usb = `${root}/sys/devices/usb5/5-1/5-1:1.2`
+    Deno.mkdirSync(usb, { recursive: true })
+    Deno.mkdirSync(`${root}/sys/bus/usb/drivers/rtl8821cu`, { recursive: true })
+    Deno.mkdirSync(`${root}/sys/class/net/wlan0/phy80211`, { recursive: true })
+    Deno.symlinkSync(`${root}/sys/bus/usb`, `${usb}/subsystem`)
+    Deno.symlinkSync(`${root}/sys/bus/usb/drivers/rtl8821cu`, `${usb}/driver`)
+    Deno.symlinkSync(usb, `${root}/sys/class/net/wlan0/device`)
+    Deno.writeTextFileSync(`${root}/sys/class/net/wlan0/address`, "88:49:2d:1d:4e:aa\n")
+    Deno.writeTextFileSync(`${root}/sys/class/net/wlan0/phy80211/name`, "phy0\n")
     const all = { myap50G: ["802-11-wireless.ssid=CA9B_NO.943_5G"], ...profiles }
     for (const [name, lines] of Object.entries(all)) {
         Deno.writeTextFileSync(`${state}/profiles/${name}`, lines.join("\n") + "\n")
@@ -318,6 +357,116 @@ Deno.test("networking-manager: priority and forget", async () => {
         assertEquals((await manager(f, ["list"])).json, { known: [] })
         // the hotspot's profile is never touched
         assert(profile(f, "myap50G"))
+    } finally {
+        Deno.removeSync(f.dir, { recursive: true })
+    }
+})
+
+/** GOS's dongle hosting its Wi-Fi Direct group (go.json), with a driver binary on PATH */
+function dongle(f: Fake, driver: string) {
+    Deno.mkdirSync(`${f.root}/run`, { recursive: true })
+    Deno.writeTextFileSync(
+        `${f.root}/run/rtl8851bu.go.json`,
+        JSON.stringify({ ssid: "DIRECT-4H-m20", freq: 5745, channel: 149, interface: "rtwlan0", bssid: "90:de:80:62:b4:45" }),
+    )
+    Deno.writeTextFileSync(`${f.dir}/bin/rtl8851bu`, driver, { mode: 0o755 })
+}
+
+const AOS_CARD = {
+    id: "usb-88492d1d4eaa",
+    name: "USB Wi-Fi (RTL8821CU)",
+    interface: "wlan0",
+    bus: "usb",
+    driver: "rtl8821cu",
+    chipset: "RTL8821CU",
+    mac: "88:49:2d:1d:4e:aa",
+    connected: true,
+    ssid: "dimensional-edge",
+    link_mbps: 270,
+    band: "5 GHz",
+    channel: 128,
+    modes: ["internet"],
+    mode: "internet",
+    mode_settable: false,
+    mode_reason: "this card only joins networks (its hotspot is network-safety's fallback, not Wi-Fi Direct)",
+    power_save: false,
+    power_save_settable: true,
+    power_save_reason: null,
+}
+
+Deno.test("networking-manager: one card (AOS's), named from its bus and driver, read-only", async () => {
+    const f = fake("office-wifi", { "office-wifi": OFFICE }, VISIBLE)
+    try {
+        const cards = await manager(f, ["cards"])
+        assertEquals(cards.code, 0, cards.reason)
+        assertEquals(cards.json, { cards: [AOS_CARD] })
+        // its own id and none works; another isn't here
+        assertEquals((await manager(f, ["status", "--card", AOS_CARD.id])).json.ssid, "dimensional-edge")
+        assertEquals((await manager(f, ["status", "--card", "usb-000000000000"])).reason, "no Wi-Fi card usb-000000000000 here")
+        assert(!/connection (add|modify|up|delete|edit)|systemctl (stop|start)|iw dev wlan0 set/.test(read(f, "log")))
+        // power saving: now (iw) and for next time (its profile); its mode can't change
+        assertEquals((await manager(f, ["power-save", "on", "--card", AOS_CARD.id])).json, {})
+        assertEquals(read(f, "powersave").trim(), "on")
+        assert(profile(f, "office-wifi")!.includes("802-11-wireless.powersave=3"))
+        assertEquals((await manager(f, ["mode", "internet"])).json, {})
+        assertEquals((await manager(f, ["mode", "both"])).reason, AOS_CARD.mode_reason)
+        assertEquals((await manager(f, ["mode", "sideways"])).code, 2)
+    } finally {
+        Deno.removeSync(f.dir, { recursive: true })
+    }
+})
+
+Deno.test("networking-manager: GOS's dongle before its driver has ctl: a card from go.json that says why it can't change", async () => {
+    const f = fake("office-wifi", { "office-wifi": OFFICE }, VISIBLE)
+    dongle(f, OLD_DRIVER)
+    try {
+        const cards = await manager(f, ["cards"])
+        assertEquals(cards.code, 0, cards.reason)
+        assertEquals(cards.json.cards[0].id, AOS_CARD.id)
+        const card = cards.json.cards[1]
+        assertEquals([card.id, card.name, card.bus, card.mode, card.band, card.channel], [
+            "usb-90de8062b445",
+            "USB Wi-Fi (RTL8851BU)",
+            "usb",
+            "direct",
+            "5 GHz",
+            149,
+        ])
+        assertEquals(card.modes, ["direct"])
+        assertEquals([card.mode_settable, card.power_save_settable], [false, false])
+        assert(card.mode_reason.includes("no control command"))
+        // its saved networks are Desktop's; the rest needs ctl
+        assertEquals((await manager(f, ["list", "--card", card.id])).json, { known: [] })
+        const status = await manager(f, ["status", "--card", card.id])
+        assertEquals(status.code, 1)
+        assertEquals(status.reason, card.mode_reason)
+        // AOS's card still goes to AOS
+        assertEquals((await manager(f, ["status"])).json.ssid, "dimensional-edge")
+    } finally {
+        Deno.removeSync(f.dir, { recursive: true })
+    }
+})
+
+Deno.test("networking-manager: GOS's dongle with ctl: its card and commands go to its driver, the password on stdin", async () => {
+    const f = fake("office-wifi", { "office-wifi": OFFICE }, VISIBLE)
+    dongle(f, CTL_DRIVER)
+    try {
+        const cards = await manager(f, ["cards"])
+        assertEquals(cards.json.cards.map((card: { id: string }) => card.id), [AOS_CARD.id, "usb-90de8062b445"])
+        assertEquals(cards.json.cards[1].mode, "both")
+        const id = ["--card", "usb-90de8062b445"]
+        assertEquals((await manager(f, ["status", ...id])).json.ip, "10.0.0.20")
+        const joined = await manager(f, ["connect", "lab", "--password-stdin", ...id], `${PASSWORD}\n`)
+        assertEquals(joined.json, { ip: "10.0.0.20" }, joined.reason)
+        assertEquals(read(f, "dongle_pw").trim(), PASSWORD)
+        assertEquals((await manager(f, ["mode", "internet", ...id])).json, {})
+        assertEquals((await manager(f, ["power-save", "off", ...id])).json, {})
+        const log = read(f, "log")
+        assert(!log.includes(PASSWORD), "the password was on a command line")
+        assert(log.includes("rtl8851bu ctl connect lab --password-stdin"), log)
+        assert(log.includes("rtl8851bu ctl mode internet"), log)
+        // nothing reached AOS's NetworkManager for the dongle
+        assert(!/connection (add|modify|up)|systemctl stop/.test(log), log)
     } finally {
         Deno.removeSync(f.dir, { recursive: true })
     }
