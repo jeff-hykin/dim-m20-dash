@@ -12,6 +12,8 @@ const CONNECT_UNIT = "m20tool-networking-connect"
 const DONGLE_GO_STATE = "/run/rtl8851bu.go.json"
 /** the dongle's tun interface in run (client) mode */
 const DONGLE_TUN = "rtwlan0"
+/** the dongle service's control socket (`rtl8851bu serve`, any mode: its station link is rtwlan1 when the group runs) */
+const DONGLE_CONTROL = "/run/rtl8851bu.sock"
 /** the dongle's driver binaries, the running go service's first (`rtl8851bu` on PATH last) */
 const DONGLE_BINARIES = ["/usr/local/libexec/rtl8851bu/rtl8851bu-go", "/usr/local/libexec/rtl8851bu/rtl8851bu"]
 const NO_CTL = "the rtl8851bu driver here has no control command yet (needs the sta_go_concurrent build)"
@@ -789,7 +791,7 @@ async function ctl(args: string[], stdin?: string): Promise<Record<string, unkno
 /** GOS's RTL8851BU dongle as a card, or null when there's none: from its driver's ctl, else what's readable */
 export async function dongleCard(): Promise<Record<string, unknown> | null> {
     const goUp = exists(DONGLE_GO_STATE)
-    if (!goUp && !exists(`/sys/class/net/${DONGLE_TUN}`)) {
+    if (!goUp && !exists(DONGLE_CONTROL) && !exists(`/sys/class/net/${DONGLE_TUN}`)) {
         return null
     }
     const answered = await ctl(["card"])

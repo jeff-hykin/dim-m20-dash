@@ -254,7 +254,7 @@ both).
   `connection.autoconnect-priority`, the order network-safety's Discovery now tries saved networks in (then signal).
 
 Cards: `cards` lists two ordinary cards, AOS's wlan0 first (the dog's internet; Desktop uses the first by default), then
-GOS's RTL8851BU dongle when it's there (`/run/rtl8851bu.go.json` or `rtwlan0`). Desktop isn't told one is on another
+GOS's RTL8851BU dongle when it's there (`/run/rtl8851bu.go.json`, its service's `/run/rtl8851bu.sock`, or `rtwlan0`). Desktop isn't told one is on another
 board. Each is named and id'd as Desktop would: AOS's (an RTL8821CU on USB) is `USB Wi-Fi (RTL8821CU)`,
 `usb-<its MAC>`; the dongle `USB Wi-Fi (RTL8851BU)`, `usb-<its MAC>` (go.json's `bssid`). Every other command takes
 `--card <id>`: the dongle's go to its driver, the rest to AOS as above.
@@ -274,11 +274,11 @@ no `ctl` counts as none). Each prints one JSON object and exits 0, else non-zero
 | command | prints |
 | ------- | ------ |
 | `ctl card` | its card object, as in dimos-desktop's `docs/networking_manager.md` (`bus: "usb"`, `id: usb-<MAC>`) |
-| `ctl status` | as `manager status` (`interface: "rtwlan0"`) |
+| `ctl status` | as `manager status` (`interface`: the station's `rtwlan1` next to the group, the group's `rtwlan0` in mode `direct`) |
 | `ctl scan` | as `manager scan` |
-| `ctl connect <ssid> [--password-stdin] [--hidden]` | `{"ip": str\|null}`; it keeps no logins (the passphrase comes each time) |
+| `ctl connect <ssid> [--password-stdin] [--hidden]` | `{"ip": str\|null}` once joined (a failure puts the previous network back); it keeps only the current network's login, to rejoin after a restart (Desktop keeps the list) |
 | `ctl disconnect` | `{}` |
-| `ctl mode <internet\|direct\|both>` | `{}`: `direct` hosts the Wi-Fi Direct group (go.json as today), `both` joins and hosts at once |
+| `ctl mode <internet\|direct\|both>` | `{}` once the service is back in that mode (it restarts, a few seconds): `direct` hosts the Wi-Fi Direct group (go.json as today), `both` joins and hosts at once on one channel (the group follows the network's) |
 | `ctl power-save <on\|off>` | `{}` |
 
 ## System commands it runs
