@@ -610,11 +610,13 @@ async function perform(p: Params): Promise<unknown> {
 /** a write as root: the request (password included) in a 0600 file the root copy reads and deletes, its answer in
  * another; a connect runs as its own systemd unit, so it finishes (network-safety started again) if ssh drops */
 async function asRoot(p: Params): Promise<unknown> {
-    const input = Deno.makeTempFileSync({ prefix: "m20tool-net-in-" })
-    const result = Deno.makeTempFileSync({ prefix: "m20tool-net-out-" })
+    // in a private folder, not /tmp itself: fs.protected_regular stops root opening another user's file in a sticky folder
+    const dir = Deno.makeTempDirSync({ prefix: "m20tool-net-" })
+    const input = `${dir}/in`
+    const result = `${dir}/out`
+    Deno.writeTextFileSync(result, "")
     try {
-        Deno.chmodSync(input, 0o600)
-        Deno.writeTextFileSync(input, JSON.stringify(p))
+        Deno.writeTextFileSync(input, JSON.stringify(p), { mode: 0o600 })
         const argv = [...self(), "networking-manager", "--local", "--input", input, "--result", result]
         // a connect finishes in network-safety's loop even if this ssh drops
         const unit = argv
@@ -640,13 +642,7 @@ async function asRoot(p: Params): Promise<unknown> {
         }
         throw new Refused(`the change on AOS didn't finish${why ? `: ${why}` : ` (exit ${done.code})`}`)
     } finally {
-        for (const path of [input, result]) {
-            try {
-                Deno.removeSync(path)
-            } catch {
-                // the root copy already removed it
-            }
-        }
+        Deno.removeSync(dir, { recursive: true })
     }
 }
 
