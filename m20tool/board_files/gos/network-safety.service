@@ -1,0 +1,17 @@
+[Unit]
+Description=M20 network safety on GOS: the uplink (via AOS on eth0, else the RTL8851BU dongle, with Tailscale) (~/readme/network_safety.md)
+After=network-online.target rtl8851bu-go.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+# the same compiled tool as AOS's, role "gos" in its config.json; state in /run/network-safety/state.json
+Environment=NETWORK_SAFETY_DIR=/home/user/readme/network_safety NO_COLOR=1
+ExecStart=/usr/local/libexec/m20-network-safety run
+WatchdogSec=300
+NotifyAccess=all
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

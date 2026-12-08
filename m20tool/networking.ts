@@ -3,11 +3,10 @@ import { at, exists, readText } from "./board.ts"
 import { AOS_IP, BOARD_PASSWORD, USER } from "./dog.ts"
 import { compiled } from "./install.ts"
 import { type Board, run as onBoard } from "./remote.ts"
+import { NETWORK_SAFETY_BIN } from "./steps.ts"
 
 /** network-safety's config on AOS: its iface, hotspot connection and join timeout are this tool's too */
 const NETWORK_SAFETY_CONFIG = "/home/user/readme/network_safety/config.json"
-/** one connect at a time, and one that outlives a dropped ssh (it always restarts network-safety) */
-const CONNECT_UNIT = "m20tool-networking-connect"
 /** where the dongle's driver writes its Wi-Fi Direct group (rtl8851bu go mode) */
 const DONGLE_GO_STATE = "/run/rtl8851bu.go.json"
 /** the dongle's tun interface in run (client) mode */
@@ -302,154 +301,35 @@ async function scan() {
     return { networks }
 }
 
-/** nmcli's reason a connection didn't come up, for a phone */
-function joinFailure(ssid: string, error: string, gavePassword: boolean): string {
-    if (/secrets were required|no secrets|802-1x supplicant|\(7\)|\(8\)/i.test(error)) {
-        return gavePassword ? `${ssid} refused the password` : `${ssid} needs a password`
+/** A change to AOS's Wi-Fi: network-safety carries it out (its running loop, which joins, holds and falls back), and
+ * only when GOS's network-safety confirms a second way in (the dongle); the passphrase on its stdin. */
+async function safetyRequest(args: string[], password?: string) {
+    const done = await run([at(NETWORK_SAFETY_BIN), "request", ...args], password ? `${password}\n` : undefined)
+    if (done.code === 127) {
+        throw new Refused("AOS has no network-safety here (run m20tool setup)")
     }
-    if (/no network with ssid/i.test(error)) {
-        return `${ssid} isn't in range`
-    }
-    if (/ip configuration could not be reserved|\(5\)/i.test(error)) {
-        return `${ssid}: no IP address (its DHCP didn't answer)`
-    }
-    if (/timeout|timed out/i.test(error)) {
-        return `${ssid}: not connected in time`
-    }
-    return `${ssid}: ${error}`
-}
-
-/** sets (or with null, removes) a profile's WPA password through nmcli's edit mode: the password only on its stdin */
-async function setPassword(name: string, password: string | null, keyMgmt = "wpa-psk") {
-    const lines = password === null
-        ? ["remove 802-11-wireless-security"]
-        : [`set 802-11-wireless-security.key-mgmt ${keyMgmt}`, `set 802-11-wireless-security.psk ${password}`]
-    await nmcli(["connection", "edit", "id", name], [...lines, "save persistent", "quit", ""].join("\n"))
-}
-
-/** a name for a new profile, like setup's aos/wifi step */
-const profileName = (ssid: string) => `m20tool-${ssid.replace(/[^\w.-]/g, "_")}`
-
-/** Joins `ssid` on AOS (root): network-safety is stopped around the join and always started again after, so it
- * adopts the new network (it keeps a client link it finds at start) or falls back as it always does. */
-async function connect(p: Params) {
-    const { iface, apConnection, joinTimeoutSeconds } = safety()
-    const ssid = p.ssid ?? ""
-    const password = p.password ?? ""
-    if (!ssid || new TextEncoder().encode(ssid).length > 32) {
-        throw new Refused("a network name is 1 to 32 bytes")
-    }
-    if (password && !(password.length >= 8 && password.length <= 63)) {
-        throw new Refused("a WPA password is 8 to 63 characters")
-    }
-    const [hotspot] = await fields(apConnection, ["802-11-wireless.ssid"]).catch(() => [""])
-    if (ssid === hotspot) {
-        throw new Refused(`${ssid} is the dog's own hotspot: network-safety brings it up by itself`)
-    }
-    let [name] = await profilesFor(ssid, apConnection)
-    let created = false
-    let previousSecurity: { keyMgmt: string; psk: string } | null = null
-    if (!name) {
-        if (!password) {
-            const seen = (await scan()).networks.find((network) => network.ssid === ssid)
-            if (seen && seen.security !== "open") {
-                throw new Refused(`${ssid} needs a password`)
-            }
-            if (!seen && !p.hidden) {
-                throw new Refused(`${ssid} isn't in range`)
-            }
-        }
-        name = profileName(ssid)
-        await nmcli([
-            "connection",
-            "add",
-            "type",
-            "wifi",
-            "ifname",
-            iface,
-            "con-name",
-            name,
-            "ssid",
-            ssid,
-            "connection.autoconnect",
-            "no",
-            ...(p.hidden ? ["802-11-wireless.hidden", "yes"] : []),
-        ])
-        created = true
-    } else if (password) {
-        const [keyMgmt, psk] = await fields(
-            name,
-            ["802-11-wireless-security.key-mgmt", "802-11-wireless-security.psk"],
-            true,
-        )
-        previousSecurity = { keyMgmt, psk }
-    }
-    // network-safety alone decides when to join a saved network
-    await nmcli(["connection", "modify", name, "connection.autoconnect", "no"])
-    if (password) {
-        await setPassword(name, password)
-    }
-    const before = await wlan(iface)
-    if (before.connected && before.connection === name) {
-        return { ip: await address(iface) }
-    }
-    const safetyRan = (await run(["systemctl", "is-active", "--quiet", "network-safety"])).code === 0
-    if (safetyRan) {
-        // its ExecStopPost puts the hotspot up unless it is already
-        await run(["systemctl", "stop", "network-safety"])
-    }
+    let answer: { ok?: boolean; error?: string; ip?: string | null } = {}
     try {
-        const up = await run([
-            "nmcli",
-            ...(joinTimeoutSeconds ? ["--wait", String(joinTimeoutSeconds)] : []),
-            "connection",
-            "up",
-            name,
-            "ifname",
-            iface,
-        ])
-        const after = await wlan(iface).catch(() => ({ connected: false, connection: "" }))
-        if (up.code === 0 && after.connected && after.connection === name) {
-            return { ip: await address(iface) }
-        }
-        const why = joinFailure(
-            ssid,
-            (lastLine(up.stderr) || lastLine(up.stdout)).replace(/^Error: /, ""),
-            !!password,
-        )
-        if (created) {
-            await run(["nmcli", "connection", "delete", name])
-        } else if (previousSecurity) {
-            await setPassword(
-                name,
-                previousSecurity.keyMgmt ? previousSecurity.psk : null,
-                previousSecurity.keyMgmt || undefined,
-            ).catch(() => {})
-        }
-        const previous = before.connected && before.connection !== apConnection ? before.connection : ""
-        let back = ""
-        if (previous) {
-            const again = await run(["nmcli", "connection", "up", previous, "ifname", iface])
-            back = again.code === 0 ? `; back on ${previous}` : `; ${previous} didn't come back`
-        }
-        throw new Refused(`${why}${back}`)
-    } finally {
-        if (safetyRan) {
-            await run(["systemctl", "start", "network-safety"])
-        }
+        answer = JSON.parse(done.stdout.trim().split("\n").pop() || "{}")
+    } catch {
+        // its reason is on stderr
     }
+    if (done.code !== 0 || !answer.ok) {
+        throw new Refused(answer.error || lastLine(done.stderr) || `network-safety request exit ${done.code}`)
+    }
+    return answer
+}
+
+async function connect(p: Params) {
+    const answer = await safetyRequest(
+        ["connect", p.ssid ?? "", ...(p.password ? ["--password-stdin"] : []), ...(p.hidden ? ["--hidden"] : [])],
+        p.password,
+    )
+    return { ip: answer.ip ?? null }
 }
 
 async function forget(p: Params) {
-    const { apConnection } = safety()
-    const names = await profilesFor(p.ssid ?? "", apConnection)
-    if (!names.length) {
-        throw new Refused(`no saved network ${p.ssid}`)
-    }
-    // the network in use goes down with it; network-safety then tries the others, else the hotspot
-    for (const name of names) {
-        await nmcli(["connection", "delete", name])
-    }
+    await safetyRequest(["forget", p.ssid ?? ""])
     return {}
 }
 
@@ -688,25 +568,12 @@ async function aosCard() {
     }
 }
 
-/** power saving on AOS's card (root): now with iw, and on its active profile for the next time it comes up */
 async function setPowerSave(p: Params) {
-    const { iface } = safety()
-    const now = await wlan(iface)
-    if (!now.connected || !now.connection) {
-        throw new Refused(`${iface} isn't up`)
-    }
-    const set = await run(["iw", "dev", iface, "set", "power_save", p.on ? "on" : "off"])
-    if (set.code !== 0) {
-        throw new Refused(
-            set.code === 127 ? "iw isn't installed (it sets power saving)" : `iw: ${lastLine(set.stderr)}`,
-        )
-    }
-    // NetworkManager's 802-11-wireless.powersave: 3 enable, 2 disable
-    await nmcli(["connection", "modify", now.connection, "802-11-wireless.powersave", p.on ? "3" : "2"])
+    await safetyRequest(["power-save", p.on ? "on" : "off"])
     return {}
 }
 
-async function setMode(p: Params) {
+function setMode(p: Params) {
     if (p.mode !== "internet") {
         throw new Refused(AOS_MODE_REASON)
     }
@@ -749,9 +616,8 @@ async function asRoot(p: Params): Promise<unknown> {
         Deno.chmodSync(input, 0o600)
         Deno.writeTextFileSync(input, JSON.stringify(p))
         const argv = [...self(), "networking-manager", "--local", "--input", input, "--result", result]
-        const unit = p.command === "connect"
-            ? ["systemd-run", "--quiet", "--wait", "--collect", `--unit=${CONNECT_UNIT}`, ...argv]
-            : argv
+        // a connect finishes in network-safety's loop even if this ssh drops
+        const unit = argv
         const done = isRoot() ? await run(unit) : await run(["sudo", "-S", "-p", "", ...unit], `${BOARD_PASSWORD}\n`)
         let answer: { ok?: unknown; error?: string } = {}
         try {
@@ -894,6 +760,10 @@ export async function dongleCard(): Promise<Record<string, unknown> | null> {
         // half-written: what's left is still a card
     }
     const mode = goUp ? "direct" : "internet"
+    // plugged in, its driver not answering yet (it starts within seconds of a plug-in): a card that says so
+    const why = usb && !exists(DONGLE_CONTROL) && !goUp
+        ? "the dongle's driver (rtl8851bu-go.service) isn't running yet: it starts within seconds of plugging in"
+        : NO_CTL
     return {
         id: cardId("usb", go.bssid ?? null, go.interface ?? DONGLE_TUN),
         ...named,
@@ -911,10 +781,10 @@ export async function dongleCard(): Promise<Record<string, unknown> | null> {
         modes: [mode],
         mode,
         mode_settable: false,
-        mode_reason: NO_CTL,
+        mode_reason: why,
         power_save: null,
         power_save_settable: false,
-        power_save_reason: NO_CTL,
+        power_save_reason: why,
     }
 }
 

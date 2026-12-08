@@ -520,20 +520,23 @@ function denoStep(board: Board): Step {
     return withCheck(step, deno.checked)
 }
 
-function networkSafetyStep(dog: Dog): Step {
-    const id = "aos/network-safety"
+function networkSafetyStep(dog: Dog, board: "aos" | "gos" = "aos"): Step {
+    const id = `${board}/network-safety`
     let hash = ""
+    const target = board === "aos" ? dog.aos : dog.gos
     const binary = needsUpload(
-        dog.aos,
+        target,
         id,
         "not this build",
         "the compiled network-safety (aarch64, this release)",
         networkSafetyBinary,
     )
     const step = boardStepOf(
-        dog.aos,
+        target,
         id,
-        "AOS: network-safety, compiled at /usr/local/libexec/m20-network-safety (hotspot or Wi-Fi on wlan0, always falling back to the hotspot; ~/readme/network_safety.md)",
+        board === "aos"
+            ? "AOS: network-safety, compiled at /usr/local/libexec/m20-network-safety (hotspot or Wi-Fi on wlan0, always falling back to the hotspot; Wi-Fi changes only with a second way in; ~/readme/network_safety.md)"
+            : "GOS: network-safety (the same tool, role gos): the default route via AOS, the USB Wi-Fi dongle taking over (with Tailscale) while that path is down; replaces aos-uplink",
         () => ({ upload: binary.upload(), networkSafetySha256: hash }),
         { before: binary.before, planExtra: binary.planExtra },
     )
@@ -618,28 +621,9 @@ function wifiSteps(dog: Dog, ssid: string, password: string): Step[] {
 }
 
 function gosUplinkSteps(dog: Dog): Step[] {
-    let aosWlanOnline = false
-    const wlanOnline = async () => !(await boardStep(dog.aos, "aos/wlan-online", "check", {})).todos.length
-    const uplink = boardStepOf(
-        dog.gos,
-        "gos/aos-uplink",
-        "GOS: internet through AOS's Wi-Fi (aos-uplink), once AOS has internet over wlan0",
-        () => ({ aosWlanOnline }),
-        {
-            before: async () => {
-                aosWlanOnline = await wlanOnline()
-            },
-        },
-    )
     return [
-        {
-            ...uplink,
-            // the plan needs it too: whether AOS has internet over wlan0 decides what the step does
-            check: async () => {
-                aosWlanOnline = await wlanOnline()
-                return await uplink.check()
-            },
-        },
+        // GOS's uplink (via AOS, else the dongle) is network-safety's to keep, like AOS's wlan0
+        networkSafetyStep(dog, "gos"),
         boardStepOf(
             dog.aos,
             "aos/drop-route",

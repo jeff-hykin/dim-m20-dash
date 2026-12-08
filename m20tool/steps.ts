@@ -259,49 +259,125 @@ const usbEthernet: BoardStep = {
     ],
 }
 
-const AOS_UPLINK_FILES = () => [
-    file("/usr/local/bin/aos-uplink-up", "gos/aos-uplink-up", 0o755),
-    file("/etc/systemd/system/aos-uplink.service", "gos/aos-uplink.service", 0o644),
+/** network-safety's config on each board; the role is the only key setup sets (the tool writes the rest) */
+const SAFETY_CONFIG = "/home/user/readme/network_safety/config.json"
+const GOS_SAFETY_FILES = () => [
+    file("/home/user/readme/network_safety.md", "aos/network_safety.md", 0o644, "user"),
+    file("/etc/systemd/system/network-safety.service", "gos/network-safety.service", 0o644),
 ]
+/** what network-safety's gos role replaced: the one-shot default route via AOS */
+const OLD_AOS_UPLINK = ["/etc/systemd/system/aos-uplink.service", "/usr/local/bin/aos-uplink-up"]
 
-/** GOS's default route via AOS is already what aos-uplink-up sets (its --check, here in Deno) */
-async function aosRouteCorrect(): Promise<boolean> {
-    const line = (await ipv4()).split("\n").find((l) => /10\.21\.31\./.test(l))
-    const dev = line?.trim().split(/\s+/)[1]
-    return !!dev &&
-        (await defaultRoutes()).split("\n").some((r) => r.trim() === `default via 10.21.31.103 dev ${dev} metric 600`)
-}
-const UPLINK_LIVE = {
-    uplinkRestart: async () => !(await aosRouteCorrect()),
-    uplinkEnable: () => notEnabledNow("aos-uplink.service"),
+/** the config's role, or null when there is no readable config */
+function safetyRole(): string | null {
+    try {
+        return JSON.parse(readText(SAFETY_CONFIG) ?? "")?.role ?? "aos"
+    } catch {
+        return null
+    }
 }
 
-const aosUplink: BoardStep = {
-    id: "gos/aos-uplink",
+// GOS's network-safety (the same compiled tool, role gos): the uplink choice, the dongle as warm standby; restarted on a
+// change (GOS has no wlan0 to lose; the routes stay through a restart)
+const gosNetworkSafety: BoardStep = {
+    id: "gos/network-safety",
     board: "GOS",
-    title: "GOS: internet through AOS's Wi-Fi (aos-uplink), once AOS has internet over wlan0",
+    title:
+        `GOS: network-safety (role gos), compiled at ${NETWORK_SAFETY_BIN}: the default route via AOS, the USB Wi-Fi dongle taking over (with Tailscale) while that path is down; replaces aos-uplink`,
     root: true,
-    check: async () => ({
-        todos: [...filesDiffer(AOS_UPLINK_FILES()), ...(await notEnabled("aos-uplink.service"))],
-        data: { live: await liveAnswers(UPLINK_LIVE) },
-    }),
-    actions: (p) =>
-        p.aosWlanOnline === false
-            ? [{ kind: "do", text: "skipped: AOS has no internet over wlan0 yet (rerun once it has)", run: () => {} }]
-            : [
-                ...putAll(AOS_UPLINK_FILES()),
-                daemonReload(),
-                onlyIf(p, "uplinkEnable", UPLINK_LIVE.uplinkEnable, "it's already enabled", [
-                    sys("systemctl", "enable", "aos-uplink.service"),
-                ]),
-                onlyIf(
-                    p,
-                    "uplinkRestart",
-                    UPLINK_LIVE.uplinkRestart,
-                    "the default route via AOS (10.21.31.103, metric 600) is already there",
-                    [sys("systemctl", "restart", "aos-uplink.service")],
-                ),
+    check: async (p) => {
+        const changed = [
+            ...filesDiffer(GOS_SAFETY_FILES()),
+            ...((await sha256(NETWORK_SAFETY_BIN)) === p.networkSafetySha256
+                ? []
+                : [`${NETWORK_SAFETY_BIN} missing or not this build`]),
+            ...(safetyRole() === "gos" ? [] : [`${SAFETY_CONFIG}: role isn't gos`]),
+        ]
+        return {
+            todos: [
+                ...changed,
+                ...OLD_AOS_UPLINK.filter(exists).map((path) => `old ${path} still there`),
+                ...(await notEnabled("network-safety.service")),
+                ...((await active("network-safety.service")) ? [] : ["network-safety.service not running"]),
             ],
+            data: { live: { restart: changed.length > 0 } },
+        }
+    },
+    actions: (p) => [
+        {
+            kind: "do",
+            text:
+                `(only when it differs) install the uploaded compiled network-safety as ${NETWORK_SAFETY_BIN} (755); remove the upload`,
+            run: () => {
+                if (p.upload) {
+                    Deno.mkdirSync(at("/usr/local/libexec"), { recursive: true })
+                    put(NETWORK_SAFETY_BIN, Deno.readFileSync(at(p.upload)), 0o755)
+                    Deno.removeSync(at(p.upload))
+                }
+            },
+        },
+        ...putAll(GOS_SAFETY_FILES()),
+        {
+            kind: "do",
+            text: `${SAFETY_CONFIG}: role gos (the tool fills in the rest)`,
+            run: () => {
+                if (safetyRole() !== "gos") {
+                    let config: Record<string, unknown> = {}
+                    try {
+                        config = JSON.parse(readText(SAFETY_CONFIG) ?? "{}")
+                    } catch {
+                        // unreadable: start from the tool's defaults
+                    }
+                    const info = Deno.statSync(at("/home/user"))
+                    Deno.mkdirSync(at("/home/user/readme/network_safety"), { recursive: true })
+                    Deno.chownSync(at("/home/user/readme/network_safety"), info.uid!, info.gid!)
+                    put(SAFETY_CONFIG, JSON.stringify({ ...config, role: "gos" }, null, 4) + "\n", 0o644)
+                }
+            },
+        },
+        {
+            kind: "do",
+            text:
+                "stop and disable the old aos-uplink.service and remove it and aos-uplink-up (the route it set stays)",
+            run: async () => {
+                if (exists(OLD_AOS_UPLINK[0])) {
+                    await exec(["systemctl", "disable", "aos-uplink.service"])
+                }
+                removeFiles(OLD_AOS_UPLINK.filter(exists))
+            },
+        },
+        daemonReload(),
+        sys("systemctl", "enable", "network-safety.service"),
+        {
+            kind: "do",
+            text:
+                "systemctl restart network-safety.service if anything above changed, else start it if it isn't running",
+            run: async () => {
+                if (p.live?.restart) {
+                    await exec(["systemctl", "restart", "network-safety.service"])
+                } else if (!(await active("network-safety.service"))) {
+                    await exec(["systemctl", "start", "network-safety.service"])
+                }
+            },
+        },
+    ],
+    revert: {
+        check: async () => [
+            ...(exists("/etc/systemd/system/network-safety.service") ? ["network-safety.service is there"] : []),
+            ...((await active("network-safety.service")) ? ["network-safety.service running"] : []),
+        ],
+        actions: () => [
+            {
+                kind: "do",
+                text: "stop and disable network-safety.service (the routes it set stay until the next boot)",
+                run: async () => {
+                    await exec(["systemctl", "disable", "--now", "network-safety.service"])
+                },
+            },
+            unput("/etc/systemd/system/network-safety.service"),
+            daemonReload(),
+        ],
+    },
 }
 
 // ---------------------------------------------------------------------------------------------------- both
@@ -2273,17 +2349,81 @@ const switchFiles = (p: Params): FileSpec[] => [
 export const NETWORKING_MANAGER = "/home/user/.dimos/networking/manager"
 const networkingManagerFiles = (): FileSpec[] => [file(NETWORKING_MANAGER, "gos/networking-manager", 0o755)]
 
+/** Desktop's config, where its `networking.fallback` note names the service that keeps a way back in */
+const DESKTOP_CONFIG = "/home/user/.dimos/config.yaml"
+export const FALLBACK_NOTE =
+    "network-safety on AOS+GOS (m20tool); state: m20-network-safety status, GET http://10.21.31.104:8722/status"
+
+/** config.yaml with `networking.fallback` set to `note` (null: removed), every other line as it was */
+export function withFallbackNote(text: string, note: string | null): string {
+    const lines = text.split("\n")
+    const start = lines.findIndex((line) => /^networking:\s*$/.test(line))
+    const value = note === null ? null : `  fallback: ${JSON.stringify(note)}`
+    if (start < 0) {
+        if (value === null) {
+            return text
+        }
+        const body = text.length && !text.endsWith("\n") ? `${text}\n` : text
+        return `${body}networking:\n${value}\n`
+    }
+    let end = start + 1
+    while (end < lines.length && (/^\s/.test(lines[end]) || lines[end] === "")) {
+        end++
+    }
+    const section = lines.slice(start + 1, end).filter((line) => !/^\s+fallback:/.test(line))
+    if (value !== null) {
+        section.unshift(value)
+    }
+    const kept = section.some((line) => line.trim() !== "")
+    return [...lines.slice(0, start), ...(kept ? ["networking:", ...section] : section), ...lines.slice(end)].join("\n")
+}
+
+const fallbackNoted = () => (readText(DESKTOP_CONFIG) ?? "").includes(JSON.stringify(FALLBACK_NOTE))
+
 const gosNetworkingManager: BoardStep = {
     id: "gos/networking-manager",
     board: "GOS",
     title:
-        `GOS: DimOS Desktop's networking override at ${NETWORKING_MANAGER} (\`m20tool networking-manager\`: the phone app's Wi-Fi page drives AOS's Wi-Fi over ssh, network-safety still deciding)`,
+        `GOS: DimOS Desktop's networking override at ${NETWORKING_MANAGER} (\`m20tool networking-manager\`: the phone app's Wi-Fi page asks network-safety for AOS's Wi-Fi and the dongle's driver for the dongle, plugged in or not), and config.yaml's networking.fallback naming network-safety`,
     root: false,
-    check: () => Promise.resolve({ todos: filesDiffer(networkingManagerFiles()) }),
-    actions: () => putAll(networkingManagerFiles()),
+    check: () =>
+        Promise.resolve({
+            todos: [
+                ...filesDiffer(networkingManagerFiles()),
+                ...(fallbackNoted() ? [] : [`${DESKTOP_CONFIG}: networking.fallback doesn't name network-safety`]),
+            ],
+        }),
+    actions: () => [
+        ...putAll(networkingManagerFiles()),
+        {
+            kind: "do",
+            text: `${DESKTOP_CONFIG}: networking.fallback = "${FALLBACK_NOTE}" (the rest of the file as it is)`,
+            run: () => {
+                if (!fallbackNoted()) {
+                    Deno.mkdirSync(at("/home/user/.dimos"), { recursive: true })
+                    put(DESKTOP_CONFIG, withFallbackNote(readText(DESKTOP_CONFIG) ?? "", FALLBACK_NOTE), 0o644, "user")
+                }
+            },
+        },
+    ],
     revert: {
-        check: () => Promise.resolve(exists(NETWORKING_MANAGER) ? [`${NETWORKING_MANAGER} is there`] : []),
-        actions: () => [unput(NETWORKING_MANAGER)],
+        check: () =>
+            Promise.resolve([
+                ...(exists(NETWORKING_MANAGER) ? [`${NETWORKING_MANAGER} is there`] : []),
+                ...(fallbackNoted() ? ["config.yaml's networking.fallback is there"] : []),
+            ]),
+        actions: () => [
+            unput(NETWORKING_MANAGER),
+            {
+                kind: "do",
+                text: `${DESKTOP_CONFIG}: remove networking.fallback (if it's this note)`,
+                run: () => {
+                    if (fallbackNoted()) {
+                        put(DESKTOP_CONFIG, withFallbackNote(readText(DESKTOP_CONFIG) ?? "", null), 0o644, "user")
+                    }
+                },
+            },
+        ],
     },
 }
 
@@ -2452,7 +2592,7 @@ export const STEPS: BoardStep[] = [
     gosNetworkingManager,
     wifi,
     usbWifi,
-    aosUplink,
+    gosNetworkSafety,
     dropRoute,
     selfInstall("GOS"),
     selfInstall("AOS"),

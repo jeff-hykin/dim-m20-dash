@@ -129,7 +129,9 @@ the later ones need stops it: this computer's key on GOS / AOS, and network-safe
      setup leaves alone. `m20tool setup-step gos/usb-wifi --revert` stops and removes the unit (binary, network and
      passphrase stay). A new build: `deno run -A scripts/push_prebuilt.ts` in rtl8851bu_mac prints the three pins for
      `usb_wifi.ts`.
-   - GOS's uplink through AOS's Wi-Fi (`aos-uplink`), once AOS has internet.
+   - network-safety on GOS (the same compiled tool, role `gos`): GOS's default route via AOS on eth0, and the USB Wi-Fi
+     dongle (always joined) taking over the default route and Tailscale while that path is down, back once it answers
+     again (`~/readme/network_safety.md`); replaces the old `aos-uplink` service.
    - the dimos Hosts on GOS, AOS and NOS ([below](#the-dimos-hosts)), once GOS has internet.
    - m20tool itself on GOS and AOS (`/usr/local/bin/m20tool`, `~/.local/bin/m20`), then DimOS Desktop's networking
      override on GOS ([below](#desktops-wi-fi-page-gosnetworking-manager)).
@@ -250,13 +252,14 @@ both).
 
 - `status`, `list`, `scan` only read (`nmcli`, `tailscale status` for internet, as network-safety judges it); `scan`
   lists what NetworkManager already has and asks for a fresh scan for next time, never while AOS hosts the hotspot.
-- `connect <ssid>` saves the login (autoconnect off, like every saved network: network-safety alone decides), then, in
-  its own systemd unit (`m20tool-networking-connect`, so a dropped ssh can't leave it half done), stops network-safety
-  (its ExecStopPost puts the hotspot up), brings the network up, and always starts network-safety again: it keeps a
-  Wi-Fi link it finds at start, and falls back as always. On failure the new login is removed (or the old password put
-  back) and the previous network brought back up. The password goes over ssh's stdin into a 0600 file the root copy
-  reads and deletes, then nmcli's stdin, never a command line.
-- `forget` deletes the saved profiles for that SSID (never the hotspot's); `priority` sets
+- `connect <ssid>`, `forget <ssid>` and `power-save` are requests to AOS's network-safety
+  (`m20-network-safety request ...`, run as root on AOS): its running loop carries them out between passes, and only
+  after GOS's network-safety confirms a second way in (the dongle joined, internet and Tailscale's relay through it);
+  otherwise it refuses with the reason (`not changing AOS's Wi-Fi without a second way in: ...`). A connect saves the
+  login (autoconnect off), joins and holds it; on failure the new login is removed (or the old password put back) and
+  the previous network rejoined. It finishes in the loop even if ssh drops. The password goes over ssh's stdin into a
+  0600 file the root copy reads and deletes, then network-safety's stdin and nmcli's, never a command line.
+- `forget` deletes the saved profiles for that SSID (never the hotspot's); `priority` (no live change) sets
   `connection.autoconnect-priority`, the order network-safety's Discovery now tries saved networks in (then signal).
 
 Cards: `cards` lists two ordinary cards, the default first: AOS's wlan0 (`"default": true`: GOS's default route goes
@@ -327,11 +330,14 @@ through `sudo -S` for the apply / revert), and `grep` / `echo` for GOS's key in 
 The services setup installs run their own commands (unchanged from the hand-built dog): `usb-ethernet-up` (`ip`,
 `dhclient`, `iptables`, `sysctl`, `resolvectl`), `real-time-offset` (`phc_ctl`, `curl`, `ssh`,
 `systemctl restart
-phc2sys`), network-safety (`nmcli`, `iw`, `tailscale`, the vendor's `ap_start.sh`).
+phc2sys`), network-safety on AOS (`nmcli`, `iw`, `tailscale`, the vendor's `ap_start.sh`) and on GOS
+(`ip route`, `ping -I`, `iptables` for Tailscale's port on the dongle, `resolvectl`, `curl --interface` for the
+second-way-in check).
 
-For Desktop's networking override (`m20tool networking-manager`): on GOS, `ssh` to AOS; on AOS, `nmcli` (reads,
-`device wifi rescan`, `connection add` / `modify` / `edit` / `up` / `delete`), `tailscale status --json`, `sudo -S`,
-`systemd-run --wait`, and `systemctl is-active` / `stop` / `start network-safety`.
+For Desktop's networking override (`m20tool networking-manager`): on GOS, `ssh` to AOS and the dongle's `rtl8851bu ctl`;
+on AOS, `nmcli` (reads, `device wifi rescan`, `connection modify` for priority), `tailscale status
+--json`, `sudo -S`,
+and `m20-network-safety request` for every change to the link.
 
 ## Develop
 

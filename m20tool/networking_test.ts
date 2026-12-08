@@ -6,6 +6,7 @@ import { cardName, generationOf, phyCaps, seenSecurity, terseFields } from "./ne
 
 const here = new URL(".", import.meta.url).pathname
 const MAIN = `${here}main.ts`
+const NS_SCRIPT = new URL("./board_files/aos/network_safety_main.js", import.meta.url).pathname
 const PASSWORD = "hunter2-Sekr3t!"
 
 // a profile is a file of field=value lines in $FAKE/profiles; $FAKE/conn is wlan0's connection; every argv in $FAKE/log
@@ -109,7 +110,7 @@ exec bash -c "$*"
 
 type Fake = { dir: string; state: string; root: string; env: Record<string, string> }
 
-function fake(conn: string, profiles: Record<string, string[]>, visible: string[]): Fake {
+function fake(conn: string, profiles: Record<string, string[]>, visible: string[], guarded = false): Fake {
     const dir = Deno.makeTempDirSync({ prefix: "m20net-" })
     const state = `${dir}/state`
     const root = `${dir}/root`
@@ -124,8 +125,15 @@ function fake(conn: string, profiles: Record<string, string[]>, visible: string[
     bin("ssh", SSH)
     bin("iw", IW)
     bin("m20tool", `#!/bin/sh\nexec ${Deno.execPath()} run -A --unstable-net ${MAIN} "$@"\n`)
+    // AOS's network-safety, the real script; no loop runs here, so each request is carried out by the command itself
+    Deno.mkdirSync(`${root}/usr/local/libexec`, { recursive: true })
+    Deno.writeTextFileSync(
+        `${root}/usr/local/libexec/m20-network-safety`,
+        `#!/bin/sh\nNETWORK_SAFETY_DIR=${root}/home/user/readme/network_safety exec ${Deno.execPath()} run -A ${NS_SCRIPT} "$@"\n`,
+        { mode: 0o755 },
+    )
     Deno.writeTextFileSync(`${state}/conn`, `${conn}\n`)
-    Deno.writeTextFileSync(`${state}/ns`, "active\n")
+    Deno.writeTextFileSync(`${state}/ns`, "inactive\n")
     Deno.writeTextFileSync(`${state}/log`, "")
     Deno.writeTextFileSync(`${state}/edits`, "")
     Deno.writeTextFileSync(`${state}/visible`, visible.join("\n") + "\n")
@@ -149,7 +157,17 @@ function fake(conn: string, profiles: Record<string, string[]>, visible: string[
     }
     Deno.writeTextFileSync(
         `${root}/home/user/readme/network_safety/config.json`,
-        JSON.stringify({ savedMode: "wifiInternet", apConnection: "myap50G", iface: "wlan0", joinTimeoutSeconds: 30 }),
+        JSON.stringify({
+            savedMode: "wifiInternet",
+            apConnection: "myap50G",
+            iface: "wlan0",
+            joinTimeoutSeconds: 30,
+            guardWlanChanges: guarded,
+            stateFile: `${dir}/ns-state.json`,
+            controlSocket: `${dir}/ns.sock`,
+            // nothing answers here: GOS's verdict is "no second way in"
+            gosStatusUrl: "http://127.0.0.1:9",
+        }),
     )
     return {
         dir,
@@ -298,13 +316,9 @@ Deno.test("networking-manager: connect adds a saved login (never autoconnecting)
         const log = read(f, "log")
         assert(!log.includes(PASSWORD), "the password was on a command line")
         assert(read(f, "edits").includes(PASSWORD))
-        // network-safety stopped around the join, started after, as its own unit
-        assert(log.includes("systemd-run --quiet --wait --collect --unit=m20tool-networking-connect"), log)
-        const stop = log.indexOf("systemctl stop network-safety")
-        const up = log.indexOf("nmcli --wait 30 connection up m20tool-lab")
-        const start = log.indexOf("systemctl start network-safety")
-        assert(stop >= 0 && stop < up && up < start, log)
-        assertEquals(read(f, "ns").trim(), "active")
+        // network-safety joins it itself: nobody stops or restarts it around the join
+        assert(log.includes("nmcli --wait 30 connection up m20tool-lab"), log)
+        assert(!/systemctl (stop|start|restart) network-safety|systemd-run/.test(log), log)
         // again: already on it, nothing restarted
         Deno.writeTextFileSync(`${f.state}/log`, "")
         assertEquals((await manager(f, ["connect", "lab"])).json, { ip: "10.0.0.9" })
@@ -324,7 +338,6 @@ Deno.test("networking-manager: a refused password puts the previous network back
         assertEquals(result.reason, "lab refused the password; back on office-wifi")
         assertEquals(read(f, "conn").trim(), "office-wifi")
         assertEquals(profile(f, "m20tool-lab"), null)
-        assertEquals(read(f, "ns").trim(), "active")
     } finally {
         Deno.removeSync(f.dir, { recursive: true })
     }
@@ -360,6 +373,27 @@ Deno.test("networking-manager: plain reasons for what can't be done", async () =
         // an open network in range joins with no password
         assertEquals((await manager(f, ["connect", "Cafe"])).json, { ip: "10.0.0.9" })
         assert(profile(f, "m20tool-Cafe")!.includes("connection.autoconnect=no"))
+    } finally {
+        Deno.removeSync(f.dir, { recursive: true })
+    }
+})
+
+Deno.test("networking-manager: AOS's Wi-Fi isn't changed without a second way in (GOS's verdict)", async () => {
+    const f = fake("office-wifi", { "office-wifi": OFFICE }, VISIBLE, true)
+    try {
+        for (
+            const args of [["connect", "lab", "--password-stdin"], ["forget", "dimensional-edge"], ["power-save", "on"]]
+        ) {
+            const refused = await manager(f, args, `${PASSWORD}\n`)
+            assertEquals(refused.code, 1)
+            assert(refused.reason.startsWith("not changing AOS's Wi-Fi without a second way in: "), refused.reason)
+        }
+        assertEquals(read(f, "conn").trim(), "office-wifi")
+        assertEquals(profile(f, "m20tool-lab"), null)
+        assert(profile(f, "office-wifi"))
+        assertEquals(read(f, "powersave").trim(), "off")
+        // a read still works
+        assertEquals((await manager(f, ["status"])).json.ssid, "dimensional-edge")
     } finally {
         Deno.removeSync(f.dir, { recursive: true })
     }
@@ -536,16 +570,26 @@ Deno.test("gos/networking-manager: puts the manager where Desktop looks, idempot
             return JSON.parse(line.slice(8)).todos as string[]
         }
         const path = `${f.root}/home/user/.dimos/networking/manager`
-        assertEquals((await step("check")).length, 1)
+        const config = `${f.root}/home/user/.dimos/config.yaml`
+        Deno.mkdirSync(`${f.root}/home/user/.dimos`, { recursive: true })
+        Deno.writeTextFileSync(config, "desktop:\n  port: 5555\n")
+        // the manager, and Desktop's config naming network-safety as the fallback
+        assertEquals((await step("check")).length, 2)
         await step("apply")
         assertEquals(await step("check"), [])
+        assert(
+            Deno.readTextFileSync(config).startsWith(
+                'desktop:\n  port: 5555\nnetworking:\n  fallback: "network-safety',
+            ),
+        )
         assert(Deno.readTextFileSync(path).includes("exec /usr/local/bin/m20tool networking-manager"))
         assertEquals(Deno.statSync(path).mode! & 0o777, 0o755)
         await step("apply")
         assertEquals([...Deno.readDirSync(`${f.root}/home/user/.dimos/networking`)].length, 1)
-        assertEquals((await step("revert-check")).length, 1)
+        assertEquals((await step("revert-check")).length, 2)
         await step("revert")
         assertEquals(await step("revert-check"), [])
+        assertEquals(Deno.readTextFileSync(config), "desktop:\n  port: 5555\n")
     } finally {
         Deno.removeSync(f.dir, { recursive: true })
     }

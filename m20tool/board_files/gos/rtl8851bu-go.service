@@ -5,7 +5,7 @@ Conflicts=rtl8851bu.service
 
 [Service]
 # the mode (internet, direct, both) Desktop picks is kept in /var/lib/rtl8851bu/settings and wins over --mode
-ExecStart=/usr/local/libexec/rtl8851bu/rtl8851bu serve --mode both --name m20 --password-file /etc/rtl8851bu-go/pw --channel 149 --sta-config /etc/rtl8851bu/config --control-group user
+ExecStart=/usr/local/libexec/rtl8851bu/rtl8851bu serve --mode both --name m20 --password-file /etc/rtl8851bu-go/pw --channel 149 --sta-config /etc/rtl8851bu/config --control-group user --routing off
 Restart=always
 RestartSec=2
 

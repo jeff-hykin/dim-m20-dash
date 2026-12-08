@@ -1,6 +1,5 @@
 #!/usr/bin/env -S deno run --no-remote --cached-only --no-lock --no-config --no-prompt -A
-// M20 network safety (runs on AOS): keeps either the factory hotspot or a Wi-Fi network up on wlan0, so there is
-// always a way back in. See ../network_safety.md for the behaviour, the service, and how to change it.
+// M20 network safety, the one program that keeps a way back in: role aos (wlan0, hotspot) or gos (the uplink); ../network_safety.md.
 // No imports on purpose: nothing here may need the network (or a lockfile) to start.
 //
 //   main.js status     anyone: the config and what wlan0 is doing now
@@ -10,6 +9,7 @@
 //                      and every input when it changes ("input ..."): the shadow next to the real service
 //                      (m20-network-safety-shadow.service), to compare their decisions.
 //   main.js dry-run    root or not: one pass of every check, changing nothing
+//   main.js secondary | request connect SSID [--password-stdin] [--hidden] [--force] | forget SSID | power-save on|off
 
 // its folder (config.json): NETWORK_SAFETY_DIR (the compiled tool's unit sets it), else this file's
 const configDir = Deno.env.get("NETWORK_SAFETY_DIR") ?? import.meta.dirname
@@ -42,7 +42,41 @@ const defaults = {
     pollSeconds: 5,
     // a hotspot that fails this many starts in a row is broken: try Wi-Fi instead of retrying forever
     apAttemptsBeforeWifi: 3,
+    // which board this runs on: "aos" (wlan0, hotspot) or "gos" (the uplink choice)
+    role: "aos",
+    // where each loop writes its state (status reads it), and where requests come in (root only)
+    stateFile: "/run/network-safety/state.json",
+    controlSocket: "/run/network-safety/control.sock",
+    // aos: requested Wi-Fi changes need GOS's "secondary: ok" first, asked here
+    gosStatusUrl: "http://10.21.31.104:8722",
+    guardWlanChanges: true,
+    // gos: the uplink through AOS (its address on the robot's internal network) and the internet probe through it
+    aosGateway: "10.21.31.103",
+    internalPrefix: "10.21.31.",
+    primaryMetric: 600,
+    primaryDns: ["1.1.1.1", "8.8.8.8"],
+    probeTargets: ["1.1.1.1", "8.8.8.8"],
+    probeSeconds: 5,
+    // failed probes in a row before the dongle takes over, good ones in a row before going back
+    failAfter: 3,
+    recoverAfter: 6,
+    // gos: the dongle's driver (rtl8851bu serve --routing off) and the metrics its default route gets
+    dongleControl: "/run/rtl8851bu.sock",
+    dongleStandbyMetric: 4000,
+    dongleActiveMetric: 50,
+    tailscalePort: 41641,
+    // gos: what "the dongle is a second way in" checks through it (any HTTP answer from the Tailscale one counts)
+    internetCheckUrl: "http://connectivitycheck.gstatic.com/generate_204",
+    tailscaleCheckUrl: "https://derp1.tailscale.com/derp/probe",
+    secondaryCacheSeconds: 20,
+    // gos: status and the secondary verdict over HTTP on the internal network address (AOS asks here)
+    statusPort: 8722,
 }
+
+/** a probe ping gets half a probe interval; an HTTP check half the verdict's cache time; a restart four join times */
+const probeTimeout = (config) => Math.max(1, Math.ceil(config.probeSeconds / 2))
+const checkTimeout = (config) => Math.max(1, Math.ceil(config.secondaryCacheSeconds / 2))
+const restartTimeout = (config) => config.joinTimeoutSeconds * 4
 
 // ---------------------------------------------------------------------------- helpers
 
@@ -340,7 +374,504 @@ async function joinFor(config, kind, network) {
     return true
 }
 
-// ---------------------------------------------------------------------------- the loop
+// ---------------------------------------------------------------------------- state file and requests (both roles)
+
+/** Writes this loop's state for `status` (temp file + rename); failures are only logged once. */
+let stateWriteFailed = false
+function writeState(config, state) {
+    if (shadow) {
+        return
+    }
+    try {
+        const dir = config.stateFile.replace(/\/[^/]*$/, "")
+        Deno.mkdirSync(dir, { recursive: true })
+        const temp = `${config.stateFile}.tmp`
+        Deno.writeTextFileSync(temp, JSON.stringify({ role: config.role, updated: new Date().toISOString(), ...state }, null, 4) + "\n")
+        Deno.renameSync(temp, config.stateFile)
+        stateWriteFailed = false
+    } catch (error) {
+        if (!stateWriteFailed) {
+            log(`state file: could not write ${config.stateFile} (${error?.name})`)
+            stateWriteFailed = true
+        }
+    }
+}
+
+/** Requests from the control socket, handled by the loop between its passes; each gets one JSON answer. */
+const requests = []
+async function serveControl(config) {
+    if (shadow) {
+        return
+    }
+    let listener
+    try {
+        Deno.mkdirSync(config.controlSocket.replace(/\/[^/]*$/, ""), { recursive: true })
+        try {
+            Deno.removeSync(config.controlSocket)
+        } catch {
+            // none left over
+        }
+        listener = Deno.listen({ transport: "unix", path: config.controlSocket })
+        Deno.chmodSync(config.controlSocket, 0o600)
+    } catch (error) {
+        log(`control: no socket at ${config.controlSocket} (${error?.name}); requests can't reach this loop`)
+        return
+    }
+    for await (const conn of listener) {
+        ;(async () => {
+            try {
+                const request = JSON.parse(await readLine(conn))
+                const answer = await new Promise((resolve) => requests.push({ request, resolve }))
+                await conn.write(new TextEncoder().encode(JSON.stringify(answer) + "\n"))
+            } catch (error) {
+                await conn.write(new TextEncoder().encode(JSON.stringify({ ok: false, error: String(error?.message ?? error) }) + "\n")).catch(() => {})
+            } finally {
+                try {
+                    conn.close()
+                } catch {
+                    // closed by the other side
+                }
+            }
+        })()
+    }
+}
+
+/** The first line a connection sends (4 KB at most). */
+async function readLine(conn) {
+    const buffer = new Uint8Array(4096)
+    let text = ""
+    while (!text.includes("\n") && text.length < 4096) {
+        const n = await conn.read(buffer)
+        if (n === null) {
+            break
+        }
+        text += new TextDecoder().decode(buffer.subarray(0, n))
+    }
+    return text.split("\n")[0]
+}
+
+/** One request to a unix socket, its JSON answer (null when nothing listens there). */
+async function askSocket(path, request) {
+    let conn
+    try {
+        conn = await Deno.connect({ transport: "unix", path })
+    } catch {
+        return null
+    }
+    try {
+        await conn.write(new TextEncoder().encode(JSON.stringify(request) + "\n"))
+        return JSON.parse(await readLine(conn))
+    } finally {
+        try {
+            conn.close()
+        } catch {
+            // already closed
+        }
+    }
+}
+
+/** GOS's verdict on the second way in, asked over the internal network: {ok, reasons, ...} */
+async function secondaryVerdict(config) {
+    try {
+        const response = await fetch(`${config.gosStatusUrl}/secondary`, { signal: AbortSignal.timeout(45000) })
+        return await response.json()
+    } catch (error) {
+        return { ok: false, reasons: [`GOS's network-safety didn't answer at ${config.gosStatusUrl} (${error?.name})`] }
+    }
+}
+
+// ---------------------------------------------------------------------------- aos: requested Wi-Fi changes
+
+const profileName = (ssid) => `m20tool-${ssid.replace(/[^\w.-]/g, "_")}`
+
+async function nmcliFields(name, wanted, secrets = false) {
+    const { out } = await run(["nmcli", ...(secrets ? ["-s"] : []), "-t", "-e", "no", "-f", wanted.join(","), "connection", "show", name])
+    const lines = out.split("\n")
+    return wanted.map((field) => (lines.find((line) => line.startsWith(`${field}:`)) ?? "").slice(field.length + 1).trim())
+}
+
+async function profilesFor(config, ssid) {
+    const names = (await run(["nmcli", "-t", "-e", "no", "-f", "NAME,TYPE", "connection", "show"])).out.split("\n")
+        .map((line) => line.split(":")).filter(([name, type]) => type == "802-11-wireless" && name != config.apConnection)
+        .map(([name]) => name)
+    const found = []
+    for (const name of names) {
+        if ((await nmcliFields(name, ["802-11-wireless.ssid"]))[0] == ssid) {
+            found.push(name)
+        }
+    }
+    return found
+}
+
+/** sets (or with null, removes) a profile's WPA password through nmcli's edit mode: the password only on its stdin */
+async function setPassword(name, password, keyMgmt = "wpa-psk") {
+    const lines = password === null
+        ? ["remove 802-11-wireless-security"]
+        : [`set 802-11-wireless-security.key-mgmt ${keyMgmt}`, `set 802-11-wireless-security.psk ${password}`]
+    const child = new Deno.Command("nmcli", { args: ["connection", "edit", "id", name], stdin: "piped", stdout: "null", stderr: "null" }).spawn()
+    const writer = child.stdin.getWriter()
+    await writer.write(new TextEncoder().encode([...lines, "save persistent", "quit", ""].join("\n")))
+    await writer.close()
+    return (await child.status).code
+}
+
+function joinFailure(ssid, error, gavePassword) {
+    if (/secrets were required|no secrets|802-1x supplicant|\(7\)|\(8\)/i.test(error)) {
+        return gavePassword ? `${ssid} refused the password` : `${ssid} needs a password`
+    }
+    if (/no network with ssid/i.test(error)) {
+        return `${ssid} isn't in range`
+    }
+    if (/ip configuration could not be reserved|\(5\)/i.test(error)) {
+        return `${ssid}: no IP address (its DHCP didn't answer)`
+    }
+    if (/timeout|timed out/i.test(error)) {
+        return `${ssid}: not connected in time`
+    }
+    return `${ssid}: ${error}`
+}
+
+/** Joins a requested network (saved with autoconnect off); a failure removes the new login and rejoins the previous one. */
+async function requestConnect(config, request) {
+    const ssid = request.ssid ?? ""
+    const password = request.password ?? ""
+    if (!ssid || new TextEncoder().encode(ssid).length > 32) {
+        return { ok: false, error: "a network name is 1 to 32 bytes" }
+    }
+    if (password && !(password.length >= 8 && password.length <= 63)) {
+        return { ok: false, error: "a WPA password is 8 to 63 characters" }
+    }
+    const [hotspot] = await nmcliFields(config.apConnection, ["802-11-wireless.ssid"])
+    if (ssid == hotspot) {
+        return { ok: false, error: `${ssid} is the dog's own hotspot: network-safety brings it up by itself` }
+    }
+    let [name] = await profilesFor(config, ssid)
+    let created = false
+    let previousSecurity = null
+    if (!name && !password) {
+        // a new network with no password: only an open one in range (or a hidden one) can be joined
+        const seen = (await run(["nmcli", "-t", "-e", "no", "-f", "SIGNAL,SECURITY,SSID", "device", "wifi", "list", "ifname", config.iface, "--rescan", "no"]))
+            .out.split("\n").map((line) => line.split(":")).find(([, , ...rest]) => rest.join(":") == ssid)
+        if (seen && seen[1] != "" && seen[1] != "--") {
+            return { ok: false, error: `${ssid} needs a password` }
+        }
+        if (!seen && !request.hidden) {
+            return { ok: false, error: `${ssid} isn't in range` }
+        }
+    }
+    if (!name) {
+        name = profileName(ssid)
+        const added = await run(["nmcli", "connection", "add", "type", "wifi", "ifname", config.iface, "con-name", name, "ssid", ssid,
+            "connection.autoconnect", "no", ...(request.hidden ? ["802-11-wireless.hidden", "yes"] : [])])
+        if (added.code != 0) {
+            return { ok: false, error: `couldn't save ${ssid}: ${added.out.trim().split("\n").pop()}` }
+        }
+        created = true
+    } else if (password) {
+        const [keyMgmt, psk] = await nmcliFields(name, ["802-11-wireless-security.key-mgmt", "802-11-wireless-security.psk"], true)
+        previousSecurity = { keyMgmt, psk }
+    }
+    await run(["nmcli", "connection", "modify", name, "connection.autoconnect", "no"])
+    if (password) {
+        await setPassword(name, password)
+    }
+    const before = await wlanState(config)
+    if (before.connected && before.connection == name) {
+        return { ok: true, ip: await wlanAddress(config), joined: name }
+    }
+    log(`request: join ${ssid} (${name})`)
+    const up = await run(["nmcli", "--wait", String(config.joinTimeoutSeconds), "connection", "up", name, "ifname", config.iface],
+        { timeoutSeconds: config.joinTimeoutSeconds * 2 })
+    const after = await wlanState(config)
+    if (up.code == 0 && after.connected && after.connection == name) {
+        return { ok: true, ip: await wlanAddress(config), joined: name }
+    }
+    const why = joinFailure(ssid, up.out.trim().split("\n").pop().replace(/^Error: /, ""), !!password)
+    if (created) {
+        await run(["nmcli", "connection", "delete", name])
+    } else if (previousSecurity) {
+        await setPassword(name, previousSecurity.keyMgmt ? previousSecurity.psk : null, previousSecurity.keyMgmt || undefined)
+    }
+    const previous = before.connected && before.connection != config.apConnection ? before.connection : ""
+    let back = ""
+    if (previous) {
+        const again = await run(["nmcli", "--wait", String(config.joinTimeoutSeconds), "connection", "up", previous, "ifname", config.iface],
+            { timeoutSeconds: config.joinTimeoutSeconds * 2 })
+        back = again.code == 0 ? `; back on ${previous}` : `; ${previous} didn't come back`
+    }
+    return { ok: false, error: `${why}${back}` }
+}
+
+async function wlanAddress(config) {
+    const first = (await run(["nmcli", "-e", "no", "-g", "IP4.ADDRESS", "device", "show", config.iface])).out.split(/[\n|]/)[0].trim()
+    return first ? first.split("/")[0] : null
+}
+
+async function requestForget(config, request) {
+    const names = await profilesFor(config, request.ssid ?? "")
+    if (!names.length) {
+        return { ok: false, error: `no saved network ${request.ssid}` }
+    }
+    for (const name of names) {
+        await run(["nmcli", "connection", "delete", name])
+    }
+    return { ok: true }
+}
+
+async function requestPowerSave(config, request) {
+    const on = request.on === true
+    const set = await run(["iw", "dev", config.iface, "set", "power_save", on ? "on" : "off"])
+    const { connection } = await wlanState(config)
+    if (connection && connection != config.apConnection) {
+        // NetworkManager's values: 3 = enable, 2 = disable
+        await run(["nmcli", "connection", "modify", connection, "802-11-wireless.powersave", on ? "3" : "2"])
+    }
+    return set.code == 0 ? { ok: true } : { ok: false, error: `iw: ${set.out.trim()}` }
+}
+
+/** One request, guarded: a change to wlan0 waits for GOS to confirm the dongle is a working way in (unless forced). */
+async function handleAosRequest(config, request) {
+    if (request.cmd == "status") {
+        return { ok: true, wlan0: await wlanState(config) }
+    }
+    if (request.cmd != "request") {
+        return { ok: false, error: "cmd: status or request" }
+    }
+    const handlers = { connect: requestConnect, forget: requestForget, "power-save": requestPowerSave }
+    const handler = handlers[request.what]
+    if (!handler) {
+        return { ok: false, error: "what: connect, forget or power-save" }
+    }
+    if (config.guardWlanChanges && !request.force) {
+        const verdict = await secondaryVerdict(config)
+        if (!verdict.ok) {
+            log(`request ${request.what} refused: no second way in (${(verdict.reasons ?? []).join("; ")})`)
+            return { ok: false, error: `not changing AOS's Wi-Fi without a second way in: ${(verdict.reasons ?? ["unknown"]).join("; ")}` }
+        }
+    }
+    return await handler(config, request)
+}
+
+// ---------------------------------------------------------------------------- gos: the uplink
+
+/** The interface with the robot's internal address (eth0 on the m20), or "" before it has one. */
+function internalInterface(config) {
+    try {
+        return Deno.networkInterfaces().find((entry) => entry.family == "IPv4" && entry.address.startsWith(config.internalPrefix))?.name ?? ""
+    } catch {
+        return ""
+    }
+}
+
+function internalAddress(config) {
+    try {
+        return Deno.networkInterfaces().find((entry) => entry.family == "IPv4" && entry.address.startsWith(config.internalPrefix))?.address ?? ""
+    } catch {
+        return ""
+    }
+}
+
+/** The dongle's station link as the driver reports it: {present, connected, interface, ip, dns, ssid}. */
+async function dongleLink(config) {
+    const answer = await askSocket(config.dongleControl, { cmd: "status" }).catch(() => null)
+    const sta = answer?.sta
+    return noteInput("dongle", {
+        present: !!answer,
+        connected: sta?.state == "connected" && !!sta?.interface && !!sta?.ip,
+        interface: sta?.interface ?? null,
+        ip: sta?.ip ?? null,
+        dns: sta?.dns ?? [],
+        ssid: sta?.ssid ?? null,
+    })
+}
+
+/** Does any probe target answer a ping sent out of `dev` (bound to it, so our own default route doesn't matter)? */
+async function primaryAnswers(config, dev) {
+    if (!dev) {
+        return false
+    }
+    for (const target of config.probeTargets) {
+        const wait = probeTimeout(config)
+        if ((await run(["ping", "-n", "-q", "-c", "1", "-W", String(wait), "-I", dev, target], { timeoutSeconds: wait * 2 })).code == 0) {
+            return true
+        }
+    }
+    return false
+}
+
+async function defaultRoutes() {
+    return (await run(["ip", "route", "show", "default"])).out.split("\n").map((line) => line.trim()).filter(Boolean)
+}
+
+/** The route through AOS, with its DNS (systemd-resolved sends a link's queries out of that link). Was aos-uplink. */
+async function ensurePrimaryRoute(config, dev) {
+    const want = `default via ${config.aosGateway} dev ${dev} metric ${config.primaryMetric}`
+    if ((await defaultRoutes()).includes(want)) {
+        return false
+    }
+    await change(["ip", "route", "replace", "default", "via", config.aosGateway, "dev", dev, "metric", String(config.primaryMetric)])
+    await change(["resolvectl", "dns", dev, ...config.primaryDns])
+    await change(["resolvectl", "domain", dev, "~."])
+    log(`primary route: ${want}`)
+    return true
+}
+
+/** The dongle's route, Tailscale rule and DNS for standby or `active`; each checked first, so nothing changes needlessly. */
+async function applyDongle(config, link, active) {
+    const dev = link.interface
+    const metric = String(active ? config.dongleActiveMetric : config.dongleStandbyMetric)
+    const other = String(active ? config.dongleStandbyMetric : config.dongleActiveMetric)
+    const routes = await defaultRoutes()
+    if (!routes.some((route) => route.startsWith(`default dev ${dev} `) && route.includes(`metric ${metric}`))) {
+        await change(["ip", "route", "replace", "default", "dev", dev, "metric", metric])
+    }
+    if (routes.some((route) => route.startsWith(`default dev ${dev} `) && route.includes(`metric ${other}`))) {
+        await change(["ip", "route", "del", "default", "dev", dev, "metric", other])
+    }
+    const port = String(config.tailscalePort)
+    for (const [chain, flag, which] of [["INPUT", "-i", "--dport"], ["OUTPUT", "-o", "--sport"]]) {
+        const rule = [chain, flag, dev, "-p", "udp", which, port, "-j", "DROP"]
+        const present = (await run(["iptables", "-C", ...rule])).code == 0
+        if (active && present) {
+            await change(["iptables", "-D", ...rule])
+        } else if (!active && !present) {
+            await change(["iptables", "-I", ...rule])
+        }
+    }
+    const dns = (await run(["resolvectl", "dns", dev])).out
+    const hasDns = link.dns.some((server) => dns.includes(server))
+    if (active && !hasDns && link.dns.length) {
+        await change(["resolvectl", "dns", dev, ...link.dns])
+        await change(["resolvectl", "domain", dev, "~."])
+    } else if (!active && hasDns) {
+        await change(["resolvectl", "revert", dev])
+    }
+}
+
+/** curl through `dev`: the HTTP code (0 = no answer). */
+async function httpCode(config, dev, url) {
+    const limit = checkTimeout(config)
+    const { code, out } = await run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", String(limit), "--interface", dev, url], { timeoutSeconds: limit * 2 })
+    return code == 0 || /^\d{3}$/.test(out.trim()) ? Number(out.trim()) || 0 : 0
+}
+
+/** Is the dongle a working second way in: joined, the internet through it, and Tailscale's relays through it? */
+let secondaryCache = null
+async function secondaryNow(config) {
+    if (secondaryCache && nowS() - secondaryCache.at < config.secondaryCacheSeconds) {
+        return secondaryCache.verdict
+    }
+    const link = await dongleLink(config)
+    const reasons = []
+    let internet = false
+    let tailscale = false
+    if (!link.present) {
+        reasons.push("the USB Wi-Fi dongle on GOS isn't running (unplugged, or rtl8851bu-go.service is down)")
+    } else if (!link.connected) {
+        reasons.push("the USB Wi-Fi dongle on GOS isn't joined to a network")
+    } else {
+        internet = (await httpCode(config, link.interface, config.internetCheckUrl)) == 204
+        if (!internet) {
+            reasons.push(`no internet through the dongle (${link.ssid})`)
+        }
+        tailscale = (await httpCode(config, link.interface, config.tailscaleCheckUrl)) > 0
+        if (!tailscale) {
+            reasons.push("Tailscale's relays don't answer through the dongle")
+        }
+    }
+    const verdict = { ok: reasons.length == 0, reasons, dongle: link, internet, tailscale }
+    secondaryCache = { at: nowS(), verdict }
+    return verdict
+}
+
+/** Status and the secondary verdict over HTTP on the internal address (AOS's loop asks here before a Wi-Fi change). */
+function serveGosHttp(config, current) {
+    const hostname = internalAddress(config)
+    if (shadow || !hostname) {
+        if (!hostname) {
+            log("status: no internal address yet, no HTTP status")
+        }
+        return
+    }
+    try {
+        Deno.serve({ hostname, port: config.statusPort, onListen: () => log(`status on http://${hostname}:${config.statusPort}`) }, async (request) => {
+            const path = new URL(request.url).pathname
+            if (path == "/secondary") {
+                return Response.json(await secondaryNow(config))
+            }
+            if (path == "/status") {
+                return Response.json(current())
+            }
+            return new Response("GET /status or /secondary\n", { status: 404 })
+        })
+    } catch (error) {
+        log(`status: no HTTP on ${hostname}:${config.statusPort} (${error?.name})`)
+    }
+}
+
+// States as in ../network_safety.md's gos diagram: Primary (via AOS), Dongle (the dongle carries the route), NoUplink.
+async function serveGos(config) {
+    let state = "Primary"
+    let fails = 0
+    let goods = 0
+    let since = new Date().toISOString()
+    let switches = 0
+    let dev = ""
+    let link = { present: false, connected: false }
+    let primaryOk = null
+    const current = () => ({ state, since, switches, primary: { interface: dev, gateway: config.aosGateway, ok: primaryOk, fails, goods }, dongle: link })
+    let serving = false
+    let loggedState = null
+    while (true) {
+        await watchdogPing()
+        try {
+            dev = internalInterface(config)
+            if (dev) {
+                await ensurePrimaryRoute(config, dev)
+                // the HTTP status listens on the internal address, so it starts once eth0 has one
+                serving ||= (serveGosHttp(config, current), true)
+            }
+            primaryOk = noteInput("primary", await primaryAnswers(config, dev))
+            link = await dongleLink(config)
+            if (primaryOk) {
+                goods++
+                fails = 0
+            } else {
+                fails++
+                goods = 0
+            }
+            const before = state
+            if (state == "Primary" && fails >= config.failAfter) {
+                state = link.connected ? "Dongle" : "NoUplink"
+            } else if (state == "Dongle" && goods >= config.recoverAfter) {
+                state = "Primary"
+            } else if (state == "Dongle" && !link.connected) {
+                state = "NoUplink"
+            } else if (state == "NoUplink" && primaryOk) {
+                state = "Primary"
+            } else if (state == "NoUplink" && link.connected) {
+                state = "Dongle"
+            }
+            if (state != before) {
+                since = new Date().toISOString()
+                switches++
+                log(`uplink: ${before} -> ${state} (through AOS ${primaryOk ? `answered ${goods}` : `failed ${fails}`} in a row; dongle ${link.connected ? `on ${link.ssid}` : "not joined"})`)
+            }
+            if (link.connected) {
+                await applyDongle(config, link, state == "Dongle")
+            }
+            if (state != loggedState) {
+                loggedState = state
+            }
+            writeState(config, current())
+        } catch (error) {
+            log(`unexpected error (keeping the routes as they are): ${error?.stack ?? error}`)
+        }
+        await sleep(config.probeSeconds)
+    }
+}
+
+// ---------------------------------------------------------------------------- the loop (aos)
 
 /** Tells systemd the loop is alive (WatchdogSec); a no-op outside systemd. */
 async function watchdogPing() {
@@ -416,13 +947,28 @@ async function serve(config) {
     log(`start: saved mode ${config.savedMode}`)
 
     let loggedState = null
+    serveControl(config)
     while (true) {
         await watchdogPing()
+        // requested changes (guarded by GOS's verdict), between passes so they never race the state machine
+        while (requests.length) {
+            const { request, resolve } = requests.shift()
+            const answer = await handleAosRequest(config, request).catch((error) => ({ ok: false, error: String(error?.message ?? error) }))
+            if (request.what == "connect" && answer.ok) {
+                // a requested network starts its own Soft stretch, with a fresh Discovery clock behind it
+                enterSoft((await online(config)) ? "wifiInternet" : "wifiNoInternet", { ssid: request.ssid, profile: answer.joined })
+                saveMode(config, kind)
+                discoveryEnds = nowS() + config.discoveryMinutes * 60
+                apSince = null
+            }
+            resolve(answer)
+        }
         const label = state.startsWith("AP") ? state : `${kind}.${state}${network && state != "Discovery" ? ` (${network.ssid})` : ""}`
         if (label != loggedState) {
             log(`state: ${loggedState ?? "Boot"} -> ${label}`)
             loggedState = label
         }
+        writeState(config, { state: label, savedMode: config.savedMode, wlan0: await wlanState(config) })
         try {
             if (state == "APDiscovery") {
                 if (await startAp(config)) {
@@ -529,19 +1075,94 @@ async function dryRun(config) {
     log("visible networks:\n" + listing.out.trim())
 }
 
+/** `request ...` from a shell (m20tool's networking manager runs it on AOS): handed to the running loop. */
+async function requestCli(config, args) {
+    const [what, ...rest] = args
+    const flag = (name) => rest.includes(name)
+    const words = rest.filter((word) => !word.startsWith("--"))
+    const request = { cmd: "request", what, force: flag("--force") }
+    if (what == "connect") {
+        request.ssid = words[0]
+        request.hidden = flag("--hidden")
+        if (flag("--password-stdin")) {
+            const text = new TextDecoder().decode(await new Response(Deno.stdin.readable).arrayBuffer())
+            request.password = text.split("\n")[0].replace(/\r$/, "")
+        }
+    } else if (what == "forget") {
+        request.ssid = words[0]
+    } else if (what == "power-save" && ["on", "off"].includes(words[0])) {
+        request.on = words[0] == "on"
+    } else {
+        console.error("usage: main.js request connect SSID [--password-stdin] [--hidden] [--force] | forget SSID | power-save on|off [--force]")
+        return 2
+    }
+    let answer = await askSocket(config.controlSocket, request)
+    if (answer === null && (await run(["systemctl", "is-active", "--quiet", "network-safety"])).code != 0) {
+        // no loop running (stopped by hand): nothing to race, so it's carried out here
+        answer = await handleAosRequest(config, request)
+    } else if (answer === null) {
+        // a loop from before requests: guard here, restart it into this build (the hotspot blinks), ask again
+        if (config.guardWlanChanges && !request.force) {
+            const verdict = await secondaryVerdict(config)
+            if (!verdict.ok) {
+                console.error(`not changing AOS's Wi-Fi without a second way in: ${verdict.reasons.join("; ")}`)
+                return 1
+            }
+        }
+        console.error("network-safety's running loop is older than this build: restarting it into this one")
+        const dir = config.controlSocket.replace(/\/[^/]*$/, "")
+        Deno.mkdirSync(dir, { recursive: true })
+        const watcher = Deno.watchFs(dir)
+        await run(["systemctl", "restart", "network-safety"], { timeoutSeconds: restartTimeout(config) })
+        // the new loop's socket appearing is the event to ask again on
+        const created = (async () => {
+            for await (const event of watcher) {
+                if (event.paths.includes(config.controlSocket) && (answer = await askSocket(config.controlSocket, request)) !== null) {
+                    return
+                }
+            }
+        })()
+        if ((answer = await askSocket(config.controlSocket, request)) === null) {
+            await created
+        }
+        watcher.close()
+    }
+    console.log(JSON.stringify(answer))
+    if (!answer.ok) {
+        console.error(answer.error)
+    }
+    return answer.ok ? 0 : 1
+}
+
+function readState(config) {
+    try {
+        return JSON.parse(Deno.readTextFileSync(config.stateFile))
+    } catch {
+        return null
+    }
+}
+
 const command = Deno.args[0] ?? "status"
 const config = readConfig()
 if (command == "run") {
     if (Deno.uid() != 0 && !shadow && !Deno.env.get("NETWORK_SAFETY_TEST")) {
-        console.error("run needs root (it changes wlan0); try: main.js status")
+        console.error(`run needs root (it changes ${config.role == "gos" ? "routes" : "wlan0"}); try: main.js status`)
         Deno.exit(1)
     }
     if (!writeConfig(config)) {
         log("continuing without a writable config")
     }
-    await serve(config)
+    await (config.role == "gos" ? serveGos(config) : serve(config))
 } else if (command == "dry-run") {
     await dryRun(config)
+} else if (command == "secondary") {
+    const verdict = config.role == "gos" ? await secondaryNow(config) : await secondaryVerdict(config)
+    console.log(JSON.stringify(verdict, null, 4))
+    Deno.exit(verdict.ok ? 0 : 1)
+} else if (command == "request") {
+    Deno.exit(await requestCli(config, Deno.args.slice(1)))
+} else if (config.role == "gos") {
+    console.log(JSON.stringify({ configPath, config, state: readState(config) }, null, 4))
 } else {
-    console.log(JSON.stringify({ configPath, config, wlan0: await wlanState(config) }, null, 4))
+    console.log(JSON.stringify({ configPath, config, state: readState(config), wlan0: await wlanState(config) }, null, 4))
 }

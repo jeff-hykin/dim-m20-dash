@@ -4,9 +4,17 @@
 > confirmed yet. If it isn't seen as a hotspot station, the 15 min AP check finds "nobody" and switches to Wi-Fi.
 > Fix: `sudo systemctl stop network-safety` (the hotspot comes back), then raise `apCheckMinutes` in config.json.
 
-Runs on **AOS** (the board with the Wi-Fi radio, 10.21.31.103). AOS has one radio, `wlan0`, which can be either
-the factory hotspot (AP) or a client on a Wi-Fi network, never both. This service picks between them so there is
-always a way back into the dog. Same diagram, rendered: https://claude.ai/artifact/39Ye3L3YTyPbkcLMiuDjq8
+One program keeps a way back into the dog, on two boards (one source, `role` in each board's `config.json`):
+
+- **AOS** (role `aos`, the board with the Wi-Fi radio, 10.21.31.103): `wlan0` can be either the factory hotspot (AP) or
+  a client on a Wi-Fi network, never both; it picks between them (the first diagram). Wi-Fi changes asked of it
+  (the phone app, through Desktop's networking manager) go through it too, and only when GOS confirms a second way in.
+- **GOS** (role `gos`, 10.21.31.104): picks GOS's uplink, through AOS on eth0 or through the RTL8851BU USB Wi-Fi
+  dongle (the second diagram), and answers whether the dongle is a working second way in.
+
+### AOS: wlan0
+
+Same diagram, rendered: https://claude.ai/artifact/39Ye3L3YTyPbkcLMiuDjq8
 
 ```mermaid
 stateDiagram-v2
@@ -72,14 +80,68 @@ stateDiagram-v2
   end note
 ```
 
+### AOS: requested Wi-Fi changes
+
+`m20-network-safety request connect SSID [--password-stdin] [--hidden] | forget SSID | power-save on|off` (root; m20tool's
+networking manager runs it for the phone app) hands the change to the running loop over
+`/run/network-safety/control.sock`, which carries it out between passes, so it never races the state machine:
+
+1. **Guard:** it asks GOS (`http://10.21.31.104:8722/secondary`) whether the dongle is a second way in, and refuses
+   (`not changing AOS's Wi-Fi without a second way in: <why>`) unless it is. `--force` skips this (setup on a dog with
+   no dongle); `guardWlanChanges: false` turns it off.
+2. **connect:** saves the network (autoconnect off; the passphrase only on nmcli's stdin), joins it and, on success,
+   starts a Soft stretch on it (fresh Discovery clock). On failure the new login is removed (or the old password put
+   back) and the previous network is rejoined; the reason comes back in plain words.
+3. **forget:** deletes the network's profiles; if it was in use, the loop sees the link go and moves on (Bumps, then
+   Discovery or the hotspot). **power-save:** `iw` now and the active profile for next time.
+
+A loop from before requests (no socket) is restarted into the installed build first; like every restart of it, that
+brings the hotspot up for a moment.
+
+### GOS: the uplink
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> Primary
+  Primary --> Dongle: through AOS failed failAfter (3) probes in a row,<br/>dongle joined
+  Primary --> NoUplink: through AOS failed 3 in a row,<br/>dongle not joined
+  Dongle --> Primary: through AOS answered recoverAfter (6) in a row
+  Dongle --> NoUplink: dongle link lost
+  NoUplink --> Primary: through AOS answers
+  NoUplink --> Dongle: dongle joined
+```
+
+| State | Default route | Tailscale's WireGuard UDP on the dongle | DNS |
+|---|---|---|---|
+| Primary | via AOS on eth0, metric 600; the dongle's at metric 4000 (standby, used only by sockets bound to it) | dropped (Tailscale stays on eth0) | eth0's (1.1.1.1, 8.8.8.8) |
+| Dongle | the dongle's, metric 50 | allowed | the dongle's lease's |
+| NoUplink | as it was | as it was | as it was |
+
+- **Probe:** every `probeSeconds` (5) a ping to `probeTargets` (1.1.1.1, 8.8.8.8) bound to eth0, so the probe tests
+  the AOS path whatever the default route is. Hysteresis: `failAfter` (3) failures to leave Primary, `recoverAfter`
+  (6) successes to come back.
+- **The dongle is a warm standby:** its driver (`rtl8851bu serve --routing off`) keeps it joined to the office Wi-Fi
+  and only gives it its address; this tool owns its routes, its Tailscale rule and its DNS, read from the driver's
+  `/run/rtl8851bu.sock` (`status`: the station's interface, address and DNS). Unplugged or not joined is just "not
+  joined": nothing fails, and it is used again as soon as it reports a link.
+- **The route through AOS** (`default via 10.21.31.103 dev eth0 metric 600`, eth0's DNS) is kept here every pass;
+  this replaced the one-shot `aos-uplink` service.
+- **Second way in** (`m20-network-safety secondary`, or `GET /secondary` on `10.21.31.104:8722`): ok only when the
+  dongle is joined, `internetCheckUrl` answers 204 through it, and Tailscale's relay (`tailscaleCheckUrl`) answers
+  through it. Cached `secondaryCacheSeconds` (20). `GET /status` gives the state.
+
+State: `/run/network-safety/state.json` on each board (`status` prints it with the config).
+
 ## Files
 
-| Path (on AOS) | What |
+| Path (on AOS and GOS) | What |
 |---|---|
 | `~/readme/network_safety.md` | this file |
 | `/usr/local/libexec/m20-network-safety` | the whole tool, compiled (`deno compile`, no code cache): needs no Deno, so no Deno install or update can break it. Source: `m20tool/board_files/aos/network_safety_main.js` in github.com/dimensionalOS/dim-m20-ctrl |
 | `~/readme/network_safety/config.json` | settings plus the saved mode; written by the tool |
-| `/etc/systemd/system/network-safety.service` | the service |
+| `/etc/systemd/system/network-safety.service` | the service (GOS's has no hotspot `ExecStopPost`) |
+| `/run/network-safety/state.json`, `/run/network-safety/control.sock` | the loop's state; requests (root only) |
 | `host_start.sh` (vendor) | its last line, which ran the vendor's `loop_start_ap.sh`, is commented out on install |
 
 ## What it does
