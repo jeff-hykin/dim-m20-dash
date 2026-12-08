@@ -253,10 +253,12 @@ both).
 - `forget` deletes the saved profiles for that SSID (never the hotspot's); `priority` sets
   `connection.autoconnect-priority`, the order network-safety's Discovery now tries saved networks in (then signal).
 
-Cards: `cards` lists two ordinary cards, AOS's wlan0 first (the dog's internet; Desktop uses the first by default), then
-GOS's RTL8851BU dongle when it's there (`/run/rtl8851bu.go.json`, its service's `/run/rtl8851bu.sock`, or `rtwlan0`). Desktop isn't told one is on another
-board. Each is named and id'd as Desktop would: AOS's (an RTL8821CU on USB) is `USB Wi-Fi (RTL8821CU)`,
-`usb-<its MAC>`; the dongle `USB Wi-Fi (RTL8851BU)`, `usb-<its MAC>` (go.json's `bssid`). Every other command takes
+Cards: `cards` lists two ordinary cards, the default first: AOS's wlan0 (`"default": true`: GOS's default route goes
+through AOS) then GOS's RTL8851BU dongle when it's there (on GOS's USB as 0bda:b851, `/run/rtl8851bu.go.json`, its
+control socket or `rtwlan0`). Each is named by its model from its USB manufacturer and product strings (AOS's
+`Realtek 802.11ac NIC`, the dongle's `Realtek 802.11ax WLAN Adapter`; the chipset added in parentheses only when the
+product is missing or generic), with `where` (`on AOS`/`on GOS`, shown as is), `generation` and `bands` from `iw phy`
+(else the generation from the product's 802.11 standard, bands `[]`), and id `usb-<its MAC>`. Every other command takes
 `--card <id>`: the dongle's go to its driver, the rest to AOS as above.
 
 - AOS's card: bus and driver from AOS's sysfs, link speed, band and channel from NetworkManager's in-use network, power

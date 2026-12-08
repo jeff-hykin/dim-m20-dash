@@ -16,6 +16,8 @@ const DONGLE_TUN = "rtwlan0"
 const DONGLE_CONTROL = "/run/rtl8851bu.sock"
 /** the dongle's driver binaries, the running go service's first (`rtl8851bu` on PATH last) */
 const DONGLE_BINARIES = ["/usr/local/libexec/rtl8851bu/rtl8851bu-go", "/usr/local/libexec/rtl8851bu/rtl8851bu"]
+/** the dongle's USB vendor:product (RTL8851BU) */
+const DONGLE_USB_IDS = ["0bda:b851"]
 const NO_CTL = "the rtl8851bu driver here has no control command yet (needs the sta_go_concurrent build)"
 export const USAGE =
     "usage: manager cards | status | list | scan | connect <ssid> [--password-stdin] [--hidden] | forget <ssid> | priority <ssid> <n> | mode <internet|direct|both> | power-save <on|off>  [--card <id>]"
@@ -568,19 +570,40 @@ async function powerSave(iface: string): Promise<boolean | string> {
     return said ? said[1].toLowerCase() === "on" : `iw can't read ${iface}'s power saving: ${lastLine(result.stderr)}`
 }
 
-/** whether this card's driver can be a P2P group owner (`iw phy`) */
-async function canHostDirect(iface: string): Promise<boolean> {
-    const phy = (readText(`/sys/class/net/${iface}/phy80211/name`) ?? "").trim()
-    if (!phy) {
-        return false
-    }
-    const { stdout } = await run(["iw", "phy", phy, "info"])
-    const after = (stdout.split("Supported interface modes:")[1] ?? "").split("\n").slice(1)
+/** what `iw phy <phy> info` says a card can do: host a P2P group, its bands, its Wi-Fi generation (null: no iw) */
+export function phyCaps(info: string) {
+    const after = (info.split("Supported interface modes:")[1] ?? "").split("\n").slice(1)
     const end = after.findIndex((line) => !/^\s*\*/.test(line))
-    return (end < 0 ? after : after.slice(0, end)).some((line) => /\*\s*P2P-GO\s*$/.test(line))
+    const direct = (end < 0 ? after : after.slice(0, end)).some((line) => /\*\s*P2P-GO\s*$/.test(line))
+    // nl80211's bands, as iw numbers them
+    const names: Record<string, string> = { "1": "2.4 GHz", "2": "5 GHz", "4": "6 GHz" }
+    const bands = [...info.matchAll(/^\s*Band (\d+):/gm)].map((match) => names[match[1]]).filter(Boolean)
+    const generation = /EHT/.test(info)
+        ? "Wi-Fi 7"
+        : /HE (Iftypes|MAC Capabilities|PHY Capabilities)/.test(info)
+        ? bands.includes("6 GHz") ? "Wi-Fi 6E" : "Wi-Fi 6"
+        : /VHT Capabilities/.test(info)
+        ? "Wi-Fi 5"
+        : /HT Capabilities/.test(info)
+        ? "Wi-Fi 4"
+        : null
+    return { direct, bands, generation }
 }
 
-const AOS_MODE_REASON = "this card only joins networks (its hotspot is network-safety's fallback, not Wi-Fi Direct)"
+/** a Wi-Fi generation from a product string's 802.11 standard (802.11ax -> Wi-Fi 6), else null */
+export function generationOf(product: string): string | null {
+    const standard = /802\.11\s*(be|ax|ac|n)\b/i.exec(product)?.[1].toLowerCase()
+    return standard ? ({ be: "Wi-Fi 7", ax: "Wi-Fi 6", ac: "Wi-Fi 5", n: "Wi-Fi 4" })[standard] ?? null : null
+}
+
+async function phyInfo(iface: string) {
+    const phy = (readText(`/sys/class/net/${iface}/phy80211/name`) ?? "").trim()
+    const result = phy ? await run(["iw", "phy", phy, "info"]) : null
+    return result && result.code === 0 ? phyCaps(result.stdout) : null
+}
+
+/** this card's hotspot is network-safety's fallback; the dog's Wi-Fi Direct group is the RTL8851BU's on GOS */
+const AOS_MODE_REASON = "this card is the dog's internet (network-safety runs it), so it doesn't host Wi-Fi Direct"
 
 /** a chipset from a driver's name (rtl8821cu -> RTL8821CU), else the driver */
 export const chipsetOf = (driver: string | null) => driver && /^rtl\w+$/i.test(driver) ? driver.toUpperCase() : driver
@@ -589,9 +612,19 @@ export const chipsetOf = (driver: string | null) => driver && /^rtl\w+$/i.test(d
 export const cardId = (bus: string, mac: string | null, iface: string) =>
     `${bus}-${mac ? mac.replaceAll(":", "").toLowerCase() : iface}`
 
-/** a card's name as Desktop would give it */
-export const cardName = (bus: string, chipset: string | null) =>
-    bus === "usb" ? `USB Wi-Fi${chipset ? ` (${chipset})` : ""}` : "Built-in Wi-Fi"
+/** words that say nothing about which adapter it is */
+const GENERIC_WORDS = ["usb", "wlan", "wireless", "wifi", "wi-fi", "network", "adapter", "device", "nic", "lan", "card", "2.0", "3.0"]
+
+/** a card's name: its USB model ("Realtek 802.11ac NIC"), plus the chipset when the product is missing or generic */
+export function cardName(bus: string, chipset: string | null, manufacturer = "", product = ""): string {
+    const words = product.toLowerCase().split(/\s+/).filter(Boolean)
+    const generic = !words.length || words.every((word) => GENERIC_WORDS.includes(word))
+    const model = [product.startsWith(manufacturer) ? "" : manufacturer, product].filter(Boolean).join(" ").trim()
+    if (!model) {
+        return bus === "usb" ? `USB Wi-Fi${chipset ? ` (${chipset})` : ""}` : "Built-in Wi-Fi"
+    }
+    return generic && chipset ? `${model} (${chipset})` : model
+}
 
 /** AOS's card's id (GOS sends everything that isn't the dongle's here, and this checks it) */
 function aosCardId(iface: string) {
@@ -612,11 +645,17 @@ async function aosCard() {
     const client = now.connected && !hotspot && !!now.connection
     const [ssid] = client ? await fields(now.connection, ["802-11-wireless.ssid"]).catch(() => [now.connection]) : [""]
     const power = await powerSave(iface)
-    const direct = await canHostDirect(iface)
+    const caps = await phyInfo(iface)
     const chipset = chipsetOf(driver)
+    const usbString = (name: string) => bus === "usb" ? (readText(`${sys}/device/../${name}`) ?? "").trim() : ""
+    const product = usbString("product")
     return {
         id,
-        name: cardName(bus, chipset),
+        name: cardName(bus, chipset, usbString("manufacturer"), product),
+        default: true,
+        where: "on AOS",
+        generation: caps?.generation ?? generationOf(product),
+        bands: caps?.bands ?? [],
         interface: iface,
         bus,
         driver,
@@ -625,7 +664,7 @@ async function aosCard() {
         connected: client,
         ssid: client ? ssid || now.connection : null,
         ...(now.connected ? await link(iface) : { link_mbps: null, band: null, channel: null }),
-        modes: direct ? ["internet", "direct", "both"] : ["internet"],
+        modes: caps?.direct ? ["internet", "direct", "both"] : ["internet"],
         mode: "internet",
         mode_settable: false,
         mode_reason: AOS_MODE_REASON,
@@ -788,15 +827,44 @@ async function ctl(args: string[], stdin?: string): Promise<Record<string, unkno
     return null
 }
 
+/** the dongle's USB manufacturer and product strings, or null when it isn't plugged in */
+function dongleUsb(): { manufacturer: string; product: string } | null {
+    let entries: Deno.DirEntry[] = []
+    try {
+        entries = [...Deno.readDirSync(at("/sys/bus/usb/devices"))]
+    } catch {
+        return null
+    }
+    for (const entry of entries) {
+        const dir = `/sys/bus/usb/devices/${entry.name}`
+        const id = `${(readText(`${dir}/idVendor`) ?? "").trim()}:${(readText(`${dir}/idProduct`) ?? "").trim()}`
+        if (DONGLE_USB_IDS.includes(id)) {
+            return {
+                manufacturer: (readText(`${dir}/manufacturer`) ?? "").trim(),
+                product: (readText(`${dir}/product`) ?? "").trim(),
+            }
+        }
+    }
+    return null
+}
+
 /** GOS's RTL8851BU dongle as a card, or null when there's none: from its driver's ctl, else what's readable */
 export async function dongleCard(): Promise<Record<string, unknown> | null> {
     const goUp = exists(DONGLE_GO_STATE)
-    if (!goUp && !exists(DONGLE_CONTROL) && !exists(`/sys/class/net/${DONGLE_TUN}`)) {
+    const usb = dongleUsb()
+    if (!usb && !goUp && !exists(DONGLE_CONTROL) && !exists(`/sys/class/net/${DONGLE_TUN}`)) {
         return null
+    }
+    // the name, generation and place are this side's to give, whatever the driver says
+    const named = {
+        name: cardName("usb", "RTL8851BU", usb?.manufacturer, usb?.product),
+        default: false,
+        where: "on GOS",
+        generation: generationOf(usb?.product ?? ""),
     }
     const answered = await ctl(["card"])
     if (answered) {
-        return answered
+        return { ...answered, ...named, generation: answered.generation ?? named.generation, bands: answered.bands ?? [] }
     }
     let go: { bssid?: string; interface?: string; freq?: number; channel?: number } = {}
     try {
@@ -807,7 +875,8 @@ export async function dongleCard(): Promise<Record<string, unknown> | null> {
     const mode = goUp ? "direct" : "internet"
     return {
         id: cardId("usb", go.bssid ?? null, go.interface ?? DONGLE_TUN),
-        name: cardName("usb", "RTL8851BU"),
+        ...named,
+        bands: [],
         interface: go.interface ?? DONGLE_TUN,
         bus: "usb",
         driver: "rtl8851bu",
@@ -892,6 +961,8 @@ async function gos(args: string[]): Promise<number> {
             }
             const dongle = await dongleCard()
             const cards = [...JSON.parse(aos.stdout).cards, ...(dongle ? [dongle] : [])]
+            // the card the OS prefers first (AOS's: GOS's default route goes through AOS)
+            cards.sort((a, b) => Number(!!b.default) - Number(!!a.default))
             console.log(JSON.stringify({ cards }))
             return 0
         }

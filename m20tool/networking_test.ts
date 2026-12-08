@@ -2,7 +2,7 @@
 // fake ssh to "AOS", whose m20tool reads and drives a fake nmcli (profiles in files), with a fake systemctl for
 // network-safety (its stop puts the hotspot up, like its ExecStopPost) and a fake systemd-run. Also the setup step.
 import { assert, assertEquals } from "@std/assert"
-import { seenSecurity, terseFields } from "./networking.ts"
+import { cardName, generationOf, phyCaps, seenSecurity, terseFields } from "./networking.ts"
 
 const here = new URL(".", import.meta.url).pathname
 const MAIN = `${here}main.ts`
@@ -73,13 +73,13 @@ exec "$@"
 const TAILSCALE = `#!/bin/sh
 echo '{"BackendState":"Running","Self":{"Online":true}}'
 `
-// iw: power saving in $FAKE/powersave, a phy that can't be a P2P group owner
+// iw: power saving in $FAKE/powersave, a phy like AOS's (P2P-GO, 2.4 and 5 GHz, VHT)
 const IW = `#!/bin/bash
 echo "iw $*" >> $FAKE/log
 case "$1 $3" in
   "dev get") echo "Power save: $(cat $FAKE/powersave)";;
   "dev set") echo "$5" > $FAKE/powersave;;
-  "phy info") printf 'Wiphy phy0\\n\\tSupported interface modes:\\n\\t\\t * managed\\n\\t\\t * AP\\n\\tBand 1:\\n';;
+  "phy info") printf 'Wiphy phy0\\n\\tBand 1:\\n\\t\\tHT Capabilities 0x1862\\n\\tBand 2:\\n\\t\\tHT Capabilities 0x1862\\n\\t\\tVHT Capabilities (0x03c00022):\\n\\tSupported interface modes:\\n\\t\\t * managed\\n\\t\\t * AP\\n\\t\\t * P2P-client\\n\\t\\t * P2P-GO\\n\\tsoftware interface modes (can always be added):\\n';;
 esac
 `
 // a dongle driver from before ctl: its usage, nothing else (it exits before touching the radio)
@@ -140,6 +140,8 @@ function fake(conn: string, profiles: Record<string, string[]>, visible: string[
     Deno.symlinkSync(`${root}/sys/bus/usb/drivers/rtl8821cu`, `${usb}/driver`)
     Deno.symlinkSync(usb, `${root}/sys/class/net/wlan0/device`)
     Deno.writeTextFileSync(`${root}/sys/class/net/wlan0/address`, "88:49:2d:1d:4e:aa\n")
+    Deno.writeTextFileSync(`${root}/sys/devices/usb5/5-1/manufacturer`, "Realtek\n")
+    Deno.writeTextFileSync(`${root}/sys/devices/usb5/5-1/product`, "802.11ac NIC\n")
     Deno.writeTextFileSync(`${root}/sys/class/net/wlan0/phy80211/name`, "phy0\n")
     const all = { myap50G: ["802-11-wireless.ssid=CA9B_NO.943_5G"], ...profiles }
     for (const [name, lines] of Object.entries(all)) {
@@ -211,6 +213,23 @@ Deno.test("terse fields and scan security", () => {
         "WPA3",
         "enterprise",
     ])
+})
+
+Deno.test("card names, generations and bands", () => {
+    assertEquals(cardName("usb", "RTL8821CU", "Realtek", "802.11ac NIC"), "Realtek 802.11ac NIC")
+    assertEquals(cardName("usb", "RTL8851BU", "Realtek", "USB WLAN Adapter"), "Realtek USB WLAN Adapter (RTL8851BU)")
+    assertEquals(cardName("usb", "RTL8851BU", "Realtek", ""), "Realtek (RTL8851BU)")
+    assertEquals(cardName("usb", "RTL8851BU"), "USB Wi-Fi (RTL8851BU)")
+    assertEquals(cardName("pci", "iwlwifi"), "Built-in Wi-Fi")
+    assertEquals(["802.11ax WLAN", "802.11ac NIC", "802.11n", "802.11be", "WLAN"].map(generationOf), [
+        "Wi-Fi 6",
+        "Wi-Fi 5",
+        "Wi-Fi 4",
+        "Wi-Fi 7",
+        null,
+    ])
+    const he6 = phyCaps("\tBand 1:\n\t\tHE Iftypes: managed\n\tBand 4:\n\t\tHE Iftypes: managed\n")
+    assertEquals(he6, { direct: false, bands: ["2.4 GHz", "6 GHz"], generation: "Wi-Fi 6E" })
 })
 
 Deno.test("networking-manager: status, list and scan read AOS's Wi-Fi from GOS", async () => {
@@ -370,11 +389,21 @@ function dongle(f: Fake, driver: string) {
         JSON.stringify({ ssid: "DIRECT-4H-m20", freq: 5745, channel: 149, interface: "rtwlan0", bssid: "90:de:80:62:b4:45" }),
     )
     Deno.writeTextFileSync(`${f.dir}/bin/rtl8851bu`, driver, { mode: 0o755 })
+    // plugged in on GOS's USB, with its own strings
+    const usb = `${f.root}/sys/bus/usb/devices/7-1.2`
+    Deno.mkdirSync(usb, { recursive: true })
+    for (const [name, value] of Object.entries({ idVendor: "0bda", idProduct: "b851", manufacturer: "Realtek", product: "802.11ax WLAN Adapter" })) {
+        Deno.writeTextFileSync(`${usb}/${name}`, `${value}\n`)
+    }
 }
 
 const AOS_CARD = {
     id: "usb-88492d1d4eaa",
-    name: "USB Wi-Fi (RTL8821CU)",
+    name: "Realtek 802.11ac NIC",
+    default: true,
+    where: "on AOS",
+    generation: "Wi-Fi 5",
+    bands: ["2.4 GHz", "5 GHz"],
     interface: "wlan0",
     bus: "usb",
     driver: "rtl8821cu",
@@ -385,10 +414,10 @@ const AOS_CARD = {
     link_mbps: 270,
     band: "5 GHz",
     channel: 128,
-    modes: ["internet"],
+    modes: ["internet", "direct", "both"],
     mode: "internet",
     mode_settable: false,
-    mode_reason: "this card only joins networks (its hotspot is network-safety's fallback, not Wi-Fi Direct)",
+    mode_reason: "this card is the dog's internet (network-safety runs it), so it doesn't host Wi-Fi Direct",
     power_save: false,
     power_save_settable: true,
     power_save_reason: null,
@@ -426,12 +455,13 @@ Deno.test("networking-manager: GOS's dongle before its driver has ctl: a card fr
         const card = cards.json.cards[1]
         assertEquals([card.id, card.name, card.bus, card.mode, card.band, card.channel], [
             "usb-90de8062b445",
-            "USB Wi-Fi (RTL8851BU)",
+            "Realtek 802.11ax WLAN Adapter",
             "usb",
             "direct",
             "5 GHz",
             149,
         ])
+        assertEquals([card.default, card.where, card.generation, card.bands], [false, "on GOS", "Wi-Fi 6", []])
         assertEquals(card.modes, ["direct"])
         assertEquals([card.mode_settable, card.power_save_settable], [false, false])
         assert(card.mode_reason.includes("no control command"))
@@ -454,6 +484,8 @@ Deno.test("networking-manager: GOS's dongle with ctl: its card and commands go t
         const cards = await manager(f, ["cards"])
         assertEquals(cards.json.cards.map((card: { id: string }) => card.id), [AOS_CARD.id, "usb-90de8062b445"])
         assertEquals(cards.json.cards[1].mode, "both")
+        // this side names it and says where it is, whatever the driver said
+        assertEquals([cards.json.cards[1].name, cards.json.cards[1].where], ["Realtek 802.11ax WLAN Adapter", "on GOS"])
         const id = ["--card", "usb-90de8062b445"]
         assertEquals((await manager(f, ["status", ...id])).json.ip, "10.0.0.20")
         const joined = await manager(f, ["connect", "lab", "--password-stdin", ...id], `${PASSWORD}\n`)
