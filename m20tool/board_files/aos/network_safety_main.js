@@ -1109,6 +1109,12 @@ async function requestCli(config, args) {
                 return 1
             }
         }
+        // only a service that runs this binary comes back with a socket: an older install is setup's to migrate
+        const unit = (await run(["systemctl", "show", "-p", "ExecStart", "--value", "network-safety"])).out
+        if (!unit.includes(Deno.execPath())) {
+            console.error(`network-safety here runs an older install (${unit.match(/path=(\S+)/)?.[1] ?? "unknown"}), which takes no requests: run m20tool setup on AOS first`)
+            return 1
+        }
         console.error("network-safety's running loop is older than this build: restarting it into this one")
         const dir = config.controlSocket.replace(/\/[^/]*$/, "")
         Deno.mkdirSync(dir, { recursive: true })
