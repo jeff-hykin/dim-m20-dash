@@ -37,7 +37,7 @@ import {
 } from "./dimos_host.ts"
 import { MASK } from "./scripts.ts"
 import { policies, POLICIES_ZIP, POLICY_DIR } from "./policies.ts"
-import { SWITCH_CONF, SWITCH_DIR, SWITCH_SCRIPTS, switchConfig } from "./switch.ts"
+import { RUN_ARGS_FILE } from "./boot_mode.ts"
 
 export type BoardName = "GOS" | "AOS"
 
@@ -2337,13 +2337,12 @@ const aosWalkingPolicies: BoardStep = {
     },
 }
 
-// ---------------------------------------------------------------------------------------------------- rust_on / vendor_on
+// ---------------------------------------------------------------------------------------------------- m20's run args
 
-const switchFiles = (p: Params): FileSpec[] => [
-    ...SWITCH_SCRIPTS.map((name) => file(`${SWITCH_DIR}/${name}`, `gos/switch/${name}`, 0o755)),
-    // it holds the board password: only user reads it
-    { path: `${SWITCH_DIR}/config.sh`, content: switchConfig(checkoutOf(p), boardPasswordOf(p)), mode: 0o600 },
-]
+/** where the old rust_on / vendor_on scripts lived (now m20tool boot_mode --now): moved aside as .bak */
+const OLD_SWITCH = ["common.sh", "rust_on.sh", "vendor_on.sh", "config.sh"].map((name) =>
+    `/home/user/.local/share/m20tool/switch/${name}`
+)
 
 /** where DimOS Desktop (a user service on GOS) looks for a networking manager before its own NetworkManager code */
 export const NETWORKING_MANAGER = "/home/user/.dimos/networking/manager"
@@ -2427,33 +2426,35 @@ const gosNetworkingManager: BoardStep = {
     },
 }
 
-const gosRustSwitch: BoardStep = {
-    id: "gos/rust-switch",
+const gosRunArgs: BoardStep = {
+    id: "gos/m20-run-args",
     board: "GOS",
     title:
-        `GOS: m20tool rust_on / vendor_on's scripts in ${SWITCH_DIR} (stop the vendor units, NOS's Host as the router, restart the Hosts, \`dimos run m20\` with the controller walking; and back), and ${SWITCH_CONF} for your premap (only if missing)`,
+        `GOS: ${RUN_ARGS_FILE}, your extra \`dimos run m20\` args for m20tool launch_m20 / boot_mode rust (only if missing: it's yours), and the old rust_on / vendor_on scripts moved aside (.bak)`,
     root: false,
-    check: (p) =>
+    check: () =>
         Promise.resolve({
-            todos: [...filesDiffer(switchFiles(p)), ...(exists(SWITCH_CONF) ? [] : [`${SWITCH_CONF} missing`])],
+            todos: [
+                ...(exists(RUN_ARGS_FILE) ? [] : [`${RUN_ARGS_FILE} missing`]),
+                ...OLD_SWITCH.filter(exists).map((path) => `${path} is there`),
+            ],
         }),
-    actions: (p) => [
-        ...putAll(switchFiles(p)),
-        {
-            kind: "do",
-            text:
-                `write ${SWITCH_CONF} from board_files/gos/switch/switch.conf (only if it's missing: it's yours to edit)`,
-            run: () => {
-                if (!exists(SWITCH_CONF)) {
-                    put(SWITCH_CONF, fileText("gos/switch/switch.conf"), 0o644)
-                }
-            },
+    actions: () => [{
+        kind: "do",
+        text: `write ${RUN_ARGS_FILE} from board_files/gos/m20_run_args if it's missing; old switch scripts -> .bak`,
+        run: () => {
+            if (!exists(RUN_ARGS_FILE)) {
+                put(RUN_ARGS_FILE, fileText("gos/m20_run_args"), 0o644)
+            }
+            for (const path of OLD_SWITCH.filter(exists)) {
+                Deno.renameSync(at(path), at(`${path}.bak`))
+            }
         },
-    ],
+    }],
     revert: {
-        // your switch.conf stays
-        check: (p) => Promise.resolve(switchFiles(p).filter((f) => exists(f.path)).map((f) => `${f.path} is there`)),
-        actions: (p) => [unput(...switchFiles(p).map((f) => f.path))],
+        // your run args stay
+        check: () => Promise.resolve([]),
+        actions: () => [],
     },
 }
 
@@ -2588,7 +2589,7 @@ export const STEPS: BoardStep[] = [
     dimosHost("GOS"),
     dimosHost("AOS"),
     aosWalkingPolicies,
-    gosRustSwitch,
+    gosRunArgs,
     gosNetworkingManager,
     wifi,
     usbWifi,

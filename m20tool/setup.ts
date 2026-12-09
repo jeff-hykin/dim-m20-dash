@@ -785,7 +785,7 @@ function dimosHostSteps(dog: Dog, params: Params): Step[] {
             after: [stage, sync],
         }),
         guarded(nosHostStep(dog.nos, params)),
-        boardStepOf(dog.gos, "gos/rust-switch", stepById("gos/rust-switch")!.title, () => params),
+        boardStepOf(dog.gos, "gos/m20-run-args", stepById("gos/m20-run-args")!.title, () => params),
     ]
 }
 
@@ -819,7 +819,7 @@ const DIMOS_HOST_STEPS = [
     "gos/dimos-host",
     "aos/dimos-host",
     "nos/dimos-host",
-    "gos/rust-switch",
+    "gos/m20-run-args",
 ]
 
 const boardOf = (dog: Dog, id: string) => id.startsWith("gos/") ? dog.gos : id.startsWith("aos/") ? dog.aos : dog.nos

@@ -1,7 +1,7 @@
 // The M20 walking policies (15 ONNX models) the dimos M20 controller runs, kept in board_files/aos/policies.zip.
 import { unzipSync } from "fflate"
 
-/** where setup's aos/walking-policies step unpacks them on AOS, and what rust_on passes as --m20controller.policy-dir */
+/** where setup's aos/walking-policies step unpacks them on AOS, and what boot_mode rust passes as --m20controller.policy-dir */
 export const POLICY_DIR = "/var/opt/robot/data/m20_policies"
 /** the zip, under board_files/ (so it ships inside m20tool) */
 export const POLICIES_ZIP = "aos/policies.zip"

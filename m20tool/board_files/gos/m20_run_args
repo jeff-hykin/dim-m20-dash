@@ -1,0 +1,5 @@
+# More `dimos run m20` args for m20tool launch_m20 / boot_mode rust (after rust mode's own), one per line.
+# setup writes this file only when it is missing: it's yours. The premap m20 asks for, e.g.:
+# --choice
+# M20Relocalization=gsc
+# --gscpgo.premap-file=/var/opt/robot/data/recordings/controller/<recording>.mcap

@@ -32,10 +32,9 @@ import { boardStep } from "./board_step.ts"
 import { DIMOS_CHECKOUT, hostParamsFrom } from "./dimos_host.ts"
 import { type Board, run, sshArgs, sshPortOpen } from "./remote.ts"
 import { compiled } from "./install.ts"
-import { SWITCH_DIR } from "./switch.ts"
 import { exec as localExec } from "./board.ts"
 import { boardExec, describeStates, type Mode, query, type RobotState, switchMode, thisBoard } from "./modes.ts"
-import { type BootMode, bootMode } from "./boot_mode.ts"
+import { type BootMode, bootMode, desktopExec, type Dog, launchM20, RUN_ARGS_FILE } from "./boot_mode.ts"
 
 const HOME = Deno.env.get("HOME") ?? "."
 const onBoard = () => Deno.networkInterfaces().some((i) => i.address.startsWith("10.21.31."))
@@ -91,7 +90,7 @@ async function overSsh(name: string, options: RobotOptions, extra: string[] = []
     const forward = passwords.board !== BOARD_PASSWORD
     console.error(
         `(${
-            extra.length || ["mode", "rust_on", "vendor_on"].includes(name)
+            extra.length || ["mode", "launch_m20"].includes(name) || name.startsWith("boot_mode")
                 ? "not on the dog"
                 : "basic_server doesn't answer from here"
         }: running \`${remote}\` on GOS, ${gos.target})`,
@@ -287,6 +286,42 @@ for (const [service, info] of Object.entries(AOS_SERVICES)) {
     )
 }
 
+/** basic_server's motion and charge state (heartbeats only: read-only), null when it doesn't answer */
+async function robot(): Promise<RobotState> {
+    const link = new Link(DEFAULT_HOST, false, () => {})
+    try {
+        const basic = await link.basic(0, 3)
+        return { motion: basic!.MotionState as number, charge: basic!.Charge as number }
+    } catch {
+        return null
+    } finally {
+        link.close()
+    }
+}
+
+/** this board's way to run commands on every board (null: not on the dog) */
+function dogHere(): Dog | null {
+    const here = thisBoard(Deno.networkInterfaces().map((i) => i.address))
+    if (!here) {
+        return null
+    }
+    const exec = boardExec(
+        here,
+        passwords.board,
+        (target, command, stdin) =>
+            run({ name: "GOS", target, sharedAddress: true }, command, { stdinText: stdin, timeoutSeconds: 120 }),
+        (command, stdin) => localExec(["sh", "-c", command], stdin),
+    )
+    const readRunArgs = () => {
+        try {
+            return Deno.readTextFileSync(RUN_ARGS_FILE)
+        } catch {
+            return null
+        }
+    }
+    return { exec, robot, desktopExec, sleep: (s: number) => new Promise((r) => setTimeout(r, s * 1000)), readRunArgs }
+}
+
 /** The vendor units' switch, run on the boards (a laptop runs it on GOS over ssh). */
 async function modeCommand(mode: Mode | null, options: { dryRun?: boolean; force?: boolean }): Promise<number> {
     const here = thisBoard(Deno.networkInterfaces().map((i) => i.address))
@@ -305,18 +340,6 @@ async function modeCommand(mode: Mode | null, options: { dryRun?: boolean; force
         if (!mode) {
             describeStates(await query(exec)).forEach((line) => console.log(line))
             return 0
-        }
-        const robot = async (): Promise<RobotState> => {
-            // heartbeats only, also in a dry run: the check is read-only
-            const link = new Link(DEFAULT_HOST, false, () => {})
-            try {
-                const basic = await link.basic(0, 3)
-                return { motion: basic!.MotionState as number, charge: basic!.Charge as number }
-            } catch {
-                return null
-            } finally {
-                link.close()
-            }
         }
         return await switchMode(mode, exec, robot, { dryRun: !!options.dryRun, force: !!options.force }, console.log)
     } catch (error) {
@@ -352,102 +375,48 @@ cli.command(
     "boot_mode",
     new Command()
         .description(
-            "What the dog comes up in at its next boot, nothing started or stopped now: rust (the state rust_on leaves, NOS's Host as the router, AOS's cameras free) or vendor (as shipped)",
+            "Which stack the dog boots into, nothing started or stopped now: rust (vendor units off, NOS's Host as the router, AOS's cameras free, GOS launches m20 through Desktop) or vendor (as shipped). --now also switches the running dog (rust: only while it lies, sits or is docked)",
         )
         .arguments("<mode:string>")
+        .option(
+            "--now",
+            "Also switch now: rust stops the vendor units, restarts the Hosts and launches m20; vendor stops the run and starts the vendor units",
+        )
         .option("--dry-run", "Print each board's script, change nothing")
-        .action(async (options: { dryRun?: boolean }, mode: string) => {
+        .action(async (options: { dryRun?: boolean; now?: boolean }, mode: string) => {
             if (mode !== "rust" && mode !== "vendor") {
                 console.error("boot_mode takes rust or vendor")
                 exitCode = 1
                 return
             }
-            const here = thisBoard(Deno.networkInterfaces().map((i) => i.address))
-            if (!here) {
-                exitCode = await overSsh(`boot_mode ${mode}`, {}, options.dryRun ? ["--dry-run"] : [])
+            const dog = dogHere()
+            if (!dog) {
+                const extra = [...(options.dryRun ? ["--dry-run"] : []), ...(options.now ? ["--now"] : [])]
+                exitCode = await overSsh(`boot_mode ${mode}`, {}, extra)
                 return
             }
-            const exec = boardExec(
-                here,
-                passwords.board,
-                (target, command, stdin) =>
-                    run({ name: "GOS", target, sharedAddress: true }, command, {
-                        stdinText: stdin,
-                        timeoutSeconds: 120,
-                    }),
-                (command, stdin) => localExec(["sh", "-c", command], stdin),
+            exitCode = await bootMode(
+                mode as BootMode,
+                dog,
+                { dryRun: !!options.dryRun, now: !!options.now },
+                console.log,
             )
-            exitCode = await bootMode(mode as BootMode, exec, { dryRun: !!options.dryRun }, console.log)
-        }),
-)
-
-const SWITCH_HELP = {
-    rust_on:
-        "Vendor stack off, rust m20 on (not across reboots): stop the vendor units, NOS's Host as the router, restart the Hosts, `dimos run m20` with dimos's controller walking. The dog must be down. Extra args go to `dimos run m20`; a premap: MAP_FILE in ~/.config/m20tool/switch.conf",
-    vendor_on: "Back from rust_on: stop the dimos run, start the vendor units (rl_deploy walks). The dog must be down",
-}
-
-/** rust_on's raw args without --board-password / --hotspot-password (cliffy leaves raw args alone), applying those */
-function takePasswords(args: string[]): string[] {
-    const found: Record<string, string> = {}
-    const rest: string[] = []
-    for (let i = 0; i < args.length; i++) {
-        const [flag, inline] = args[i].split(/=(.*)/s)
-        if (flag === "--board-password" || flag === "--hotspot-password") {
-            found[flag] = inline ?? args[++i] ?? ""
-        } else {
-            rest.push(args[i])
-        }
-    }
-    usePasswords(found["--board-password"] ?? passwords.board, found["--hotspot-password"] ?? passwords.hotspot)
-    return rest
-}
-
-/** GOS's rust_on.sh / vendor_on.sh (setup's gos/rust-switch): run there, a laptop runs them on GOS over ssh. An
- * overridden board password reaches the scripts as M20_BOARD_PASSWORD (config.sh's PW otherwise). */
-async function switchCommand(name: "rust_on" | "vendor_on", rawArgs: string[]): Promise<number> {
-    const args = takePasswords(rawArgs)
-    if (args.some((arg) => arg === "--help" || arg === "-h")) {
-        console.log(`m20tool ${name}${name === "rust_on" ? " [dimos run m20 args...]" : ""}: ${SWITCH_HELP[name]}`)
-        return 0
-    }
-    const here = thisBoard(Deno.networkInterfaces().map((i) => i.address))
-    if (!here) {
-        return await overSsh(name, {}, args.map((arg) => `'${arg.replaceAll("'", `'\\''`)}'`))
-    }
-    if (here !== "GOS") {
-        console.error(`${name} runs on GOS (this is ${here})`)
-        return 1
-    }
-    const script = `${SWITCH_DIR}/${name}.sh`
-    try {
-        Deno.statSync(script)
-    } catch {
-        console.error(`no ${script}: m20tool setup-step gos/rust-switch`)
-        return 1
-    }
-    const env: Record<string, string> = passwords.board === BOARD_PASSWORD
-        ? {}
-        : { [BOARD_PASSWORD_ENV]: passwords.board }
-    return (await new Deno.Command("bash", { args: [script, ...args], env }).spawn().status).code
-}
-
-cli.command(
-    "rust_on",
-    new Command()
-        .description(SWITCH_HELP.rust_on)
-        .arguments("[args...:string]")
-        .useRawArgs()
-        .action(async (_options: unknown, ...args: string[]) => {
-            exitCode = await switchCommand("rust_on", args)
         }),
 )
 cli.command(
-    "vendor_on",
+    "launch_m20",
     new Command()
-        .description(SWITCH_HELP.vendor_on)
-        .action(async () => {
-            exitCode = await switchCommand("vendor_on", [])
+        .description(
+            `On GOS: launch the m20 blueprint through DimOS Desktop (shown there, with Stop / Restart) once the three Hosts are up, with rust mode's args plus ${RUN_ARGS_FILE}'s; nothing if a run is up. m20-autostart.service runs it at boot`,
+        )
+        .option("--wait <seconds:number>", "Keep trying this long (Hosts or Desktop still starting)", { default: 0 })
+        .action(async (options: { wait: number }) => {
+            const dog = dogHere()
+            if (!dog) {
+                exitCode = await overSsh("launch_m20", {}, [`--wait`, `${options.wait}`])
+                return
+            }
+            exitCode = await launchM20(dog, options.wait, console.log)
         }),
 )
 

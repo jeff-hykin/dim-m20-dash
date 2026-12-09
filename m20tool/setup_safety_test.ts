@@ -204,11 +204,11 @@ Deno.test("dry run: a step an earlier step's change triggers says 'would run aft
         await runStep(step("gos/dimos-host-stage", false), true, run)
         await runStep(step("gos/dimos-host-sync", true, { after: ["gos/dimos-host-stage"] }), true, run)
         await runStep(step("aos/dimos-host", true, { after: ["gos/dimos-host-sync"] }), true, run)
-        await runStep(step("gos/rust-switch", true, { after: ["gos/other"] }), true, run)
+        await runStep(step("gos/m20-run-args", true, { after: ["gos/other"] }), true, run)
     })
     assertStringIncludes(text, "[todo] step gos/dimos-host-sync\n       would run after gos/dimos-host-stage")
     assertStringIncludes(text, "[todo] step aos/dimos-host\n       would run after gos/dimos-host-sync")
-    assertStringIncludes(text, "[done] step gos/rust-switch")
+    assertStringIncludes(text, "[done] step gos/m20-run-args")
 })
 
 Deno.test("a dimos run is up: the Host steps keep their todo and refuse to apply; done steps don't even ask", async () => {
