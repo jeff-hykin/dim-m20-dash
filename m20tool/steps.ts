@@ -1841,6 +1841,12 @@ async function nativeOutputs(): Promise<string[]> {
     return found.stdout.split("\n").filter(Boolean)
 }
 
+/** a venv's Python as `major.minor` from its pyvenv.cfg (uv writes version_info, venv writes version), or null */
+export function venvPython(cfg: string | null): string | null {
+    const line = (cfg ?? "").split("\n").find((l) => /^\s*(version_info|version)\s*=/.test(l))
+    return line?.split("=")[1].trim().match(/^(\d+\.\d+)/)?.[1] ?? null
+}
+
 /** the boards' copy of the checkout at HOST_DEST (uncommitted changes included), its venv built once on GOS */
 async function stageHost(p: Params) {
     const src = checkoutOf(p)
@@ -1895,6 +1901,8 @@ async function stageHost(p: Params) {
     }
     // the base install is all `dimos host` and native-module launching need: no extras, no dev groups
     const cache = `${HOST_DEST}/.uv-cache`
+    // the venv keeps its own Python: the checkout's .python-version can name one whose wheels need a newer glibc than the board's
+    const python = venvPython(readText(`${HOST_DEST}/.venv/pyvenv.cfg`))
     try {
         await must([
             "env",
@@ -1910,6 +1918,7 @@ async function stageHost(p: Params) {
             "--no-dev",
             "--no-default-groups",
             "--link-mode=copy",
+            ...(python ? ["--python", python] : []),
         ])
     } finally {
         if (exists(cache)) {
@@ -1990,7 +1999,7 @@ const gosDimosHostStage: BoardStep = {
             {
                 kind: "do",
                 text:
-                    `(only if not staged at the checkout's revision) ${HOST_DEST} owned by user (sudo -n install -d if need be); git init there; git fetch ${src} HEAD; GIT_LFS_SKIP_SMUDGE=1 git checkout --force --detach FETCH_HEAD; git apply ${src}'s uncommitted diff; UV_CACHE_DIR=${HOST_DEST}/.uv-cache nice -n 15 ${UV} sync --frozen --no-dev --no-default-groups --link-mode=copy; the cache removed`,
+                    `(only if not staged at the checkout's revision) ${HOST_DEST} owned by user (sudo -n install -d if need be); git init there; git fetch ${src} HEAD; GIT_LFS_SKIP_SMUDGE=1 git checkout --force --detach FETCH_HEAD; git apply ${src}'s uncommitted diff; UV_CACHE_DIR=${HOST_DEST}/.uv-cache nice -n 15 ${UV} sync --frozen --no-dev --no-default-groups --link-mode=copy --python <the staged venv's own Python, from its pyvenv.cfg>; the cache removed`,
                 run: async () => {
                     if (await live.stage()) {
                         await stageHost(p)

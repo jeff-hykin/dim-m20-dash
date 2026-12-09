@@ -4,6 +4,7 @@
 // apply, write and touch nothing; an uncommitted edit in the checkout then restages, resyncs and restarts every Host.
 import { assert, assertEquals, assertStringIncludes } from "@std/assert"
 import { DEFAULT_PLACEMENT, hostParamsFrom, hostUnits, nosHostShell } from "./dimos_host.ts"
+import { venvPython } from "./steps.ts"
 
 const here = new URL(".", import.meta.url).pathname
 const MAIN = `${here}main.ts`
@@ -663,4 +664,10 @@ Deno.test("aos/dimos-host: removes the drop-ins m20tool didn't write (realtime.c
     } finally {
         Deno.removeSync(dir, { recursive: true })
     }
+})
+
+Deno.test("venvPython: a staged venv's own Python from its pyvenv.cfg (uv's version_info, venv's version)", () => {
+    assertEquals(venvPython("home = /x\nimplementation = CPython\nuv = 0.13.7\nversion_info = 3.12\n"), "3.12")
+    assertEquals(venvPython("home = /usr/bin\nversion = 3.10.12\n"), "3.10")
+    assertEquals(venvPython(null), null)
 })
