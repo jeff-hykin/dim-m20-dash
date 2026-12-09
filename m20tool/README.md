@@ -229,8 +229,7 @@ rte_checker / serial-logger disabled (not masked, so `boot_mode vendor --now` ca
 drop-in that leaves out the vendor RTSP camera server (it holds /dev/video0 and /dev/video2), and GOS's
 `m20-autostart.service`, which runs `m20tool launch_m20 --wait 900` at boot: once GOS, AOS and NOS's Hosts answer on the
 checkout's commit it launches
-`dimos run m20 --choice M20Joints=controller --choice M20Walker=controller --choice
-M20BodyImu=serial --m20controller.policy-dir=... --zenoh-connect tcp/127.0.0.1:7447 <m20_run_args>`
+`dimos run m20 --m20controller.policy-dir=... --zenoh-connect tcp/127.0.0.1:7447 <m20_run_args>`
 through DimOS Desktop's `POST /gateways/dimos/active/exec`, so the app shows the run with its Stop / Restart. The run is
 what charges the dog (the controller enables charging only while m20 runs). The first switch tars `/etc/systemd/system`
 to `/etc/systemd/system.before-boot-mode.tar.gz` on each board. `boot_mode vendor` undoes all of it.

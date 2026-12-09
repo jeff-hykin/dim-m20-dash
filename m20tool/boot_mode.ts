@@ -17,12 +17,6 @@ export type BootMode = "rust" | "vendor"
 
 /** `dimos run m20`'s args for rust mode: the controller owns the bus and walks, the IMU read off the UART */
 export const RUST_RUN_ARGS = [
-    "--choice",
-    "M20Joints=controller",
-    "--choice",
-    "M20Walker=controller",
-    "--choice",
-    "M20BodyImu=serial",
     `--m20controller.policy-dir=${POLICY_DIR}`,
     "--zenoh-connect",
     GOS_LOCAL_ROUTER,
