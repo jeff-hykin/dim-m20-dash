@@ -179,11 +179,12 @@ group_stop() {
 }
 
 dhcp_start() {
-    # p2p0 only (bind-interfaces), no DNS (port 0), no router or DNS options: the phone keeps its own internet and
-    # Android only routes the group's /24 over it anyway. The lease file is where Ubuntu's dnsmasq AppArmor profile
-    # allows one.
+    # p2p0 only (bind-interfaces), no DNS (port 0, no DNS option). The router is GOS's 192.168.49.1, as the dongle's
+    # DHCP hands out: with no router Android's WebView gathers no WebRTC candidate on the group (the gateway logs "its
+    # offer has no candidate there") and the video goes another way. Android still keeps its default route off a P2P
+    # group, so the phone keeps its own internet. The lease file is where Ubuntu's dnsmasq AppArmor profile allows one.
     local args=(--keep-in-foreground --conf-file=/dev/null --port=0 --interface="$GROUP_IF" --bind-interfaces
-        --except-interface=lo --dhcp-range="$DHCP_FIRST,$DHCP_LAST,255.255.255.0,1h" --dhcp-option=3 --dhcp-option=6
+        --except-interface=lo --dhcp-range="$DHCP_FIRST,$DHCP_LAST,255.255.255.0,1h" --dhcp-option=3,$GOS_GROUP_IP --dhcp-option=6
         --dhcp-authoritative --dhcp-leasefile="$LEASES" --pid-file=)
     if [ $DRY = 1 ]; then echo "WOULD run: dnsmasq ${args[*]}"; return; fi
     dnsmasq "${args[@]}" &
