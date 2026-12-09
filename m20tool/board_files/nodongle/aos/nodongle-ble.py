@@ -205,7 +205,7 @@ class Advertisement(dbus.service.Object):
         STATE["advertised"] = None
 
 
-STATE = {"gatt": False, "advertised": None, "said": None}
+STATE = {"gatt": False, "advertised": None, "said": None, "advert_pending": False}
 
 
 def say(text):
@@ -233,23 +233,48 @@ def refresh(bus, app, advert):
     if not info:
         say(f"no device info yet ({DEVICE_FILE}: GOS's nodongle-gos writes it); not advertising")
         return True
-    try:
-        if not STATE["gatt"]:
-            dbus.Interface(adapter, "org.bluez.GattManager1").RegisterApplication(APP_PATH, {})
+    # Both calls are async: BlueZ calls back into this process (GetManagedObjects, GetAll) before it answers, so a
+    # blocking call would deadlock the main loop until D-Bus times out
+    if STATE["gatt"] is False:
+        STATE["gatt"] = "pending"
+
+        def gatt_ok():
             STATE["gatt"] = True
             log("GATT service registered")
-        wanted = (info.get("name") or "", manufacturer_data(info, wifi_direct()["available"]))
-        if STATE["advertised"] != wanted:
-            manager = dbus.Interface(adapter, "org.bluez.LEAdvertisingManager1")
-            if STATE["advertised"] is not None:
+
+        def gatt_failed(error):
+            # AlreadyExists: an earlier registration of ours went through after all
+            STATE["gatt"] = error.get_dbus_name() == "org.bluez.Error.AlreadyExists"
+            say(f"BlueZ refused the GATT service: {error.get_dbus_name()}: {error.get_dbus_message()}")
+
+        dbus.Interface(adapter, "org.bluez.GattManager1").RegisterApplication(
+            APP_PATH, {}, reply_handler=gatt_ok, error_handler=gatt_failed)
+    wanted = (info.get("name") or "", manufacturer_data(info, wifi_direct()["available"]))
+    if STATE["advertised"] != wanted and not STATE.get("advert_pending"):
+        manager = dbus.Interface(adapter, "org.bluez.LEAdvertisingManager1")
+        if STATE["advertised"] is not None:
+            try:
                 manager.UnregisterAdvertisement(ADVERT_PATH)
-            advert.name, advert.data = wanted
-            manager.RegisterAdvertisement(ADVERT_PATH, {})
-            STATE["advertised"] = wanted
+            except dbus.DBusException:
+                pass
+        advert.name, advert.data = wanted
+        STATE["advert_pending"] = True
+
+        def advert_ok():
+            STATE["advert_pending"], STATE["advertised"] = False, wanted
             say(f"advertising {wanted[0]!r} on {ADAPTER}, manufacturer data {wanted[1].hex(' ')}")
-    except dbus.DBusException as error:
-        STATE["gatt"], STATE["advertised"] = False, None
-        say(f"BlueZ refused: {error.get_dbus_name()}: {error.get_dbus_message()}; trying again")
+
+        def advert_failed(error):
+            STATE["advert_pending"] = False
+            if error.get_dbus_name() == "org.bluez.Error.AlreadyExists":
+                # ours from an earlier call: drop it so the next pass registers the current data
+                try:
+                    manager.UnregisterAdvertisement(ADVERT_PATH)
+                except dbus.DBusException:
+                    pass
+            say(f"BlueZ refused the advertisement: {error.get_dbus_name()}: {error.get_dbus_message()}; trying again")
+
+        manager.RegisterAdvertisement(ADVERT_PATH, {}, reply_handler=advert_ok, error_handler=advert_failed)
     return True
 
 
@@ -262,7 +287,7 @@ def main():
     def bluez_owner(_name, _old, new):
         # bluetoothd restarted: everything registered is gone
         if new:
-            STATE["gatt"], STATE["advertised"] = False, None
+            STATE["gatt"], STATE["advertised"], STATE["advert_pending"] = False, None, False
 
     bus.add_signal_receiver(bluez_owner, "NameOwnerChanged", "org.freedesktop.DBus", arg0=BLUEZ)
     refresh(bus, app, advert)

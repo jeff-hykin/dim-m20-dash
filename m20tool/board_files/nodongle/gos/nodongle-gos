@@ -30,8 +30,8 @@ up() {
     ip -4 addr show dev "$GOS_GROUP_DEV" 2>/dev/null | grep -q " $GOS_GROUP_IP/32" || change ip addr replace "$GOS_GROUP_IP/32" dev "$GOS_GROUP_DEV"
     ip link show "$GOS_GROUP_DEV" 2>/dev/null | grep -q '<[^>]*,UP' || change ip link set "$GOS_GROUP_DEV" up
     iptables -C INPUT "${TAILSCALE_RULE[@]}" 2> /dev/null || change iptables -I INPUT "${TAILSCALE_RULE[@]}"
-    # replies to 192.168.49.x need no route of their own: GOS's default route is AOS (10.21.31.103)
-    ip route get "$GROUP_SUBNET_PREFIX.100" 2>/dev/null | grep -q "via $AOS " || log "warning: $GROUP_SUBNET_PREFIX.0/24 isn't routed via AOS ($(ip route get "$GROUP_SUBNET_PREFIX.100" | head -1))"
+    # replies to the phones go back through AOS, also while network-safety has the default route on the dongle
+    ip route show "$GROUP_SUBNET_PREFIX.0/24" | grep -q "via $AOS " || change ip route replace "$GROUP_SUBNET_PREFIX.0/24" via "$AOS" dev eth0
 }
 
 down() {
@@ -42,6 +42,7 @@ down() {
         change iptables -D INPUT "${TAILSCALE_RULE[@]}"
         [ $DRY = 1 ] && break
     done
+    ip route show "$GROUP_SUBNET_PREFIX.0/24" | grep -q "via $AOS " && change ip route del "$GROUP_SUBNET_PREFIX.0/24" via "$AOS"
     [ -e "/sys/class/net/$GOS_GROUP_DEV" ] && change ip link del "$GOS_GROUP_DEV"
     true
 }
