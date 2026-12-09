@@ -5,7 +5,7 @@ The same service, characteristics and advertisement as DimOS Desktop's own (dimo
 but on AOS's adapter, since GOS has no Bluetooth without the dongle:
   - Wi-Fi Direct: the AOS group from /run/nodongle/group.json (nodongle-group), host = GOS's 192.168.49.1, which the
     phone reaches through AOS.
-  - device: GOS's Desktop's own answer (GET /gateways/desktop/info/device, cut to the five handshake fields), which
+  - device: GOS's Desktop's own answer (GET /gateways/desktop/info/device, cut to the handshake fields (tls too, the phone pins it)), which
     GOS's nodongle-gos pushes to /run/nodongle/gos/device.json: the phone sees the same machine_id as with the dongle,
     so it keeps its saved password.
 Nothing is advertised until the device file is there. Python 3.8 + dbus-python + GLib (Ubuntu 20.04's), no installs.
@@ -80,7 +80,7 @@ def device():
     found = read_json(DEVICE_FILE)
     if not found or not found.get("machine_id"):
         return None
-    return {key: found.get(key) for key in ("v", "kind", "name", "machine_id", "desktop_version")}
+    return {key: found[key] for key in ("v", "kind", "name", "machine_id", "desktop_version", "tls") if key in found}
 
 
 def manufacturer_data(info, can_host):

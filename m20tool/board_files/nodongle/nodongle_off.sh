@@ -40,6 +40,10 @@ if [ -x "$STAGE/gos/nodongle-gos" ]; then
     [ -n "$leftovers" ] && act GOS "$STAGE/gos/nodongle-gos down" root
 fi
 remove_unit GOS nodongle-gos.service
+# the dongle back to its own mode (its group again)
+if look GOS "[ -e $DONGLE_DROPIN ]"; then
+    act GOS "rm -f $DONGLE_DROPIN && rmdir --ignore-fail-on-non-empty ${DONGLE_DROPIN%/*} && systemctl daemon-reload && systemctl restart rtl8851bu-go" root
+fi
 for unit in rtl8851bu-go rtl8851bu-bt; do
     # only what is enabled today (both are on the M20 this was written for)
     if look GOS "systemctl is-enabled --quiet $unit"; then

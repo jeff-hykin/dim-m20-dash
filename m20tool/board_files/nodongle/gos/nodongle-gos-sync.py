@@ -5,7 +5,7 @@ Every few seconds:
   - AOS's /run/nodongle/group.json (over ssh, as user) -> /run/dimos-wifi-direct.json for Desktop: the AOS group's ssid,
     passphrase and frequency, ip 192.168.49.1, interface nodongle0. Desktop then keeps its phone link on 192.168.49.1:7450
     and its QR code / Settings show the AOS group. Removed when AOS says its group is down.
-  - Desktop's GET /gateways/desktop/info/device (loopback; cut to the five handshake fields, never the phone link's
+  - Desktop's GET /gateways/desktop/info/device (loopback; cut to the handshake fields (tls too, the phone pins it), never the phone link's
     credentials) -> AOS's /run/nodongle/gos/device.json for nodongle-ble.
 
   nodongle-gos-sync.py                  the loop
@@ -115,7 +115,7 @@ def desktop_device():
         return None
     if not found.get("machine_id"):
         return None
-    return {key: found.get(key) for key in ("v", "kind", "name", "machine_id", "desktop_version")}
+    return {key: found[key] for key in ("v", "kind", "name", "machine_id", "desktop_version", "tls") if key in found}
 
 
 def push_device(info):

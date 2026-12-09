@@ -19,10 +19,23 @@ else
     log "  then searches for Wi-Fi again), and phone clients don't count as 'in use'. Fine for a watched test."
 fi
 
-# ---- GOS: the dongle's group and Bluetooth stop (both stay enabled: a reboot brings them back)
-for unit in rtl8851bu-go rtl8851bu-bt; do
-    unit_active GOS $unit && act GOS "systemctl stop $unit" root
-done
+# ---- GOS: the dongle drops its group but stays on the office Wi-Fi (the way in that doesn't need AOS's wlan0), its
+# Bluetooth stops. The mode is a runtime drop-in (gone at reboot), never the dongle's saved settings.
+if look GOS "grep -q '^ExecStart=.* serve ' $DONGLE_UNIT"; then
+    if ! look GOS "[ -e $DONGLE_DROPIN ]"; then
+        start=$(look GOS "grep '^ExecStart=' $DONGLE_UNIT" | sed -e 's/ --mode [a-z]*//' -e 's/$/ --mode internet --settings \/run\/rtl8851bu-nodongle.settings/')
+        act GOS "mkdir -p ${DONGLE_DROPIN%/*} && printf '[Service]\nExecStart=\n%s\n' '$start' > $DONGLE_DROPIN && systemctl daemon-reload && systemctl restart rtl8851bu-go" root
+    fi
+else
+    log "WARNING: rtl8851bu-go isn't 'serve' (no station beside the group): stopping it, so no way in through the dongle"
+    unit_active GOS rtl8851bu-go && act GOS "systemctl stop rtl8851bu-go" root
+fi
+unit_active GOS rtl8851bu-bt && act GOS "systemctl stop rtl8851bu-bt" root
+if [ $DRY = 0 ] && look GOS "[ -e $DONGLE_DROPIN ]"; then
+    log "waiting for the dongle's station (up to 60 s)"
+    for _ in $(seq 1 30); do [ ! -e /run/rtl8851bu.go.json ] && "$DONGLE_BIN" ctl status 2> /dev/null | grep -q '"connected": true' && break; sleep 2; done
+    log "dongle: $("$DONGLE_BIN" ctl status 2>&1 | tail -1)"
+fi
 # with the bridge gone, a raw controller BlueZ might pick up would advertise Desktop's handshake beside AOS's
 for adapter in $(look GOS "ls /sys/class/bluetooth 2>/dev/null"); do
     if look GOS "btmgmt -i $adapter info 2>/dev/null | grep -q 'current settings:.* powered'" root; then

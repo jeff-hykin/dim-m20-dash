@@ -3,8 +3,8 @@
 [Unit]
 Description=No-dongle phone link, GOS's side: 192.168.49.1 on nodongle0, Desktop's Wi-Fi Direct state from the AOS group
 After=network-online.target
-# one owner of 192.168.49.1 at a time: starting either one stops the other
-Conflicts=rtl8851bu-go.service
+# no Conflicts= with rtl8851bu-go: the dongle stays up as a station (mode internet); nodongle-gos up refuses while
+# anything else holds 192.168.49.1
 
 [Service]
 ExecStartPre=/var/opt/robot/data/nodongle/gos/nodongle-gos up

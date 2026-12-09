@@ -28,9 +28,11 @@ phone 192.168.49.x ── Wi-Fi Direct DIRECT-xy-m20-aos (p2p0, wlan0's channel)
   office-nat does on `wlan0`. Every rule carries the comment `nodongle`, so cleanup finds them all.
 - **Why 192.168.49.0/24 and not .50.** GOS keeps 192.168.49.1, so nothing in Desktop changes: the phone link's TLS
   certificate is made for 192.168.49.1, the zenoh-gateway's group-path filter (`zenoh_gateway/group_path.rs`) keeps
-  192.168.49.0/24 candidates for a 192.168.49.x client, and the app's saved host stays right. The dongle and this never
-  run together: `nodongle-gos.service` has `Conflicts=rtl8851bu-go.service` and refuses to start while another
-  interface holds 192.168.49.1.
+  192.168.49.0/24 candidates for a 192.168.49.x client, and the app's saved host stays right. The dongle's group and this never
+  run together: the switch puts the dongle in mode internet (a station on the office Wi-Fi only, through a runtime
+  drop-in `/run/systemd/system/rtl8851bu-go.service.d/nodongle.conf`, so its saved mode and a reboot keep `both`), and
+  `nodongle-gos.service` refuses to start while another interface holds 192.168.49.1. The dongle's station stays up as
+  the way into GOS that doesn't need AOS's `wlan0` (GOS's network-safety fails over to it).
 - **GOS (`gos/nodongle-gos`, `gos/nodongle-gos-sync.py`, `nodongle-gos.service`).** Brings up `nodongle0`, and every
   3 s copies AOS's `/run/nodongle/group.json` into `/run/dimos-wifi-direct.json` (the state file Desktop reads first:
   ssid, passphrase, freq, ip 192.168.49.1, interface `nodongle0`), so Desktop keeps its phone link on
@@ -107,7 +109,7 @@ on GOS. Logs: `journalctl -u nodongle-group -u nodongle-ble` (AOS), `journalctl 
 
 1. From a laptop: `m20tool/board_files/nodongle/stage.sh` (files only).
 2. On GOS: `/var/opt/robot/data/nodongle/nodongle_on.sh --dry-run`: read the plan.
-3. `/var/opt/robot/data/nodongle/nodongle_on.sh`. It stops `rtl8851bu-go` / `rtl8851bu-bt`, pins the office band and
+3. `/var/opt/robot/data/nodongle/nodongle_on.sh`. It puts `rtl8851bu-go` in mode internet (its group goes, its station stays), stops `rtl8851bu-bt`, pins the office band and
    rejoins (a few seconds), starts `nodongle-group`, `nodongle-gos`, `nodongle-ble`, then prints the group, GOS's
    192.168.49.1 and the phone link listener, and what Bluetooth serves.
 4. Phone: forget nothing; scan in the app. The M20 shows up (same name and machine_id); connecting joins
@@ -117,7 +119,7 @@ on GOS. Logs: `journalctl -u nodongle-group -u nodongle-ble` (AOS), `journalctl 
 5. Walk out of office range: AOS loses `dimensional-edge`, the group stays on channel 6, the link should hold.
 6. Back: `/var/opt/robot/data/nodongle/nodongle_off.sh` (`--reconnect-office` to put `wlan0` back on 5 GHz now). It
    stops and removes the three units, checks nothing is left (route, proxy ARP, iptables, `nodongle0`, state files),
-   restores `band a` and starts the dongle's two units, then waits for `/run/rtl8851bu.go.json`.
+   restores `band a`, removes the dongle's drop-in and restarts it in its own mode, starts `rtl8851bu-bt`, then waits for `/run/rtl8851bu.go.json`.
 
 If anything is wedged: `nodongle_off.sh` again (idempotent), or reboot GOS and AOS (nothing here is enabled).
 
