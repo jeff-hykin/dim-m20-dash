@@ -26,7 +26,13 @@ phy() { iw dev wlan0 info 2>/dev/null | awk '/wiphy/ {print "phy" $2}'; }
 # wlan0's frequency while it is on a network, else nothing
 wlan_freq() { iw dev wlan0 link 2>/dev/null | awk '/freq:/ {print int($2)}'; }
 group_up() { iw dev "$GROUP_IF" info 2>/dev/null | grep -q 'type P2P-GO'; }
-group_freq() { iw dev "$GROUP_IF" info 2>/dev/null | sed -n 's/.*channel [0-9]* (\([0-9]*\) MHz).*/\1/p'; }
+# iw has no channel line for a 5 GHz group on this driver: then wpa_supplicant's own
+group_freq() {
+    local freq
+    freq=$(iw dev "$GROUP_IF" info 2>/dev/null | sed -n 's/.*channel [0-9]* (\([0-9]*\) MHz).*/\1/p')
+    [ -n "$freq" ] || freq=$(wpa status 2>/dev/null | sed -n 's/^freq=//p')
+    echo "$freq"
+}
 stations() { iw dev "$GROUP_IF" station dump 2>/dev/null | grep -c '^Station'; }
 # Whether a GO may start on this frequency: wpa_supplicant refuses radar (DFS), no-IR and disabled channels
 freq_ok() {
