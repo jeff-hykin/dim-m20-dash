@@ -305,13 +305,18 @@ Deno.test({
                 [gos, "gos/all-cores", () => ({})],
                 [aos, "aos/camera-cores", () => ({})],
                 [aos, "aos/wifi", () => ({ ssid: "office", password: "s3cret-pass" })],
-                [gos, "gos/aos-uplink", () => ({ aosWlanOnline: true })],
+                [gos, "gos/network-safety", (t) => ({
+                    networkSafetySha256: nsSha,
+                    upload: t.some((x) => x.includes("not this build"))
+                        ? upload(gos, `${dir}/ns-upload`, "ns")
+                        : undefined,
+                })],
                 [aos, "aos/drop-route", () => ({})],
             ]
             // step ids whose check data / params depend on others (network-safety's hash, AOS's root key)
             const base = (
                 id: string,
-            ) => (id === "aos/network-safety"
+            ) => (id === "aos/network-safety" || id === "gos/network-safety"
                 ? { networkSafetySha256: nsSha }
                 : id === "aos/wifi"
                 ? { ssid: "office", password: "s3cret-pass" }
