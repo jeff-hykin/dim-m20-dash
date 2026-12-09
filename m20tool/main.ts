@@ -35,6 +35,7 @@ import { compiled } from "./install.ts"
 import { SWITCH_DIR } from "./switch.ts"
 import { exec as localExec } from "./board.ts"
 import { boardExec, describeStates, type Mode, query, type RobotState, switchMode, thisBoard } from "./modes.ts"
+import { type BootMode, bootMode } from "./boot_mode.ts"
 
 const HOME = Deno.env.get("HOME") ?? "."
 const onBoard = () => Deno.networkInterfaces().some((i) => i.address.startsWith("10.21.31."))
@@ -346,6 +347,39 @@ for (const mode of ["rust", "vendor"] as const) {
             }),
     )
 }
+
+cli.command(
+    "boot_mode",
+    new Command()
+        .description(
+            "What the dog comes up in at its next boot, nothing started or stopped now: rust (the state rust_on leaves, NOS's Host as the router, AOS's cameras free) or vendor (as shipped)",
+        )
+        .arguments("<mode:string>")
+        .option("--dry-run", "Print each board's script, change nothing")
+        .action(async (options: { dryRun?: boolean }, mode: string) => {
+            if (mode !== "rust" && mode !== "vendor") {
+                console.error("boot_mode takes rust or vendor")
+                exitCode = 1
+                return
+            }
+            const here = thisBoard(Deno.networkInterfaces().map((i) => i.address))
+            if (!here) {
+                exitCode = await overSsh(`boot_mode ${mode}`, {}, options.dryRun ? ["--dry-run"] : [])
+                return
+            }
+            const exec = boardExec(
+                here,
+                passwords.board,
+                (target, command, stdin) =>
+                    run({ name: "GOS", target, sharedAddress: true }, command, {
+                        stdinText: stdin,
+                        timeoutSeconds: 120,
+                    }),
+                (command, stdin) => localExec(["sh", "-c", command], stdin),
+            )
+            exitCode = await bootMode(mode as BootMode, exec, { dryRun: !!options.dryRun }, console.log)
+        }),
+)
 
 const SWITCH_HELP = {
     rust_on:
