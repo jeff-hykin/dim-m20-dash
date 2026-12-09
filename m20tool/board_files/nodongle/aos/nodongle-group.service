@@ -1,0 +1,15 @@
+# No-dongle phone link (/var/opt/robot/data/nodongle/README.md): written by nodongle_on.sh, never enabled (a reboot is
+# back to the dongle); nodongle_off.sh stops and removes it.
+[Unit]
+Description=No-dongle phone link: the Wi-Fi Direct group DIRECT-xy-m20-aos on p2p0 (AOS's own radio), DHCP, forwarding to GOS
+After=NetworkManager.service network-online.target docker.service office-nat.service
+
+[Service]
+ExecStart=/var/opt/robot/data/nodongle/aos/nodongle-group run
+# however it ends, nothing is left: the group, dnsmasq, the route, the proxy ARP entry and its iptables rules
+ExecStopPost=/var/opt/robot/data/nodongle/aos/nodongle-group cleanup
+# SIGTERM to the loop only, so it removes the group itself; then anything left is killed
+KillMode=mixed
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=10

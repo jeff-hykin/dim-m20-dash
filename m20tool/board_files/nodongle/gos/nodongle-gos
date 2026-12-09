@@ -1,0 +1,53 @@
+#!/bin/bash
+# nodongle-gos (GOS, root): GOS's side of the no-dongle phone link (../README.md). GOS keeps the phone's address
+# 192.168.49.1, now as a /32 on a dummy interface (nodongle0) instead of on the dongle's rtwlan0; AOS forwards the phone
+# to it. Desktop sees the group through /run/dimos-wifi-direct.json (written by nodongle-gos-sync.py), so it keeps its
+# phone link on 192.168.49.1:7450 and the zenoh-gateway offers 192.168.49.1 as a WebRTC candidate.
+#   nodongle-gos up [--dry-run]     the dummy interface and its address (the unit's ExecStartPre)
+#   nodongle-gos down [--dry-run]   remove them and the state file (the unit's ExecStopPost); safe to run any time
+set -u
+D=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+source "$D/../nodongle.conf"
+DRY=0
+for arg in "$@"; do [ "$arg" = --dry-run ] && DRY=1; done
+DESKTOP_STATE=/run/dimos-wifi-direct.json
+TAG=nodongle
+# like the dongle's rule on rtwlan0: Tailscale must not find a direct path over the group
+TAILSCALE_RULE=(-s "$GROUP_SUBNET_PREFIX.0/24" -p udp --dport 41641 -j DROP -m comment --comment "$TAG")
+
+log() { echo "nodongle-gos: $*"; }
+change() { if [ $DRY = 1 ]; then echo "WOULD run: $*"; else "$@"; fi }
+
+up() {
+    # the dongle's rtwlan0 (or anything else) still holding the address: two owners of 192.168.49.1 would split the phone
+    local holder
+    holder=$(ip -4 -o addr show | awk -v ip="$GOS_GROUP_IP" -v dev="$GOS_GROUP_DEV" '$4 ~ "^" ip "/" && $2 != dev {print $2}')
+    if [ -n "$holder" ]; then
+        log "$GOS_GROUP_IP is on $holder (the dongle's group still up? systemctl stop rtl8851bu-go)"
+        [ $DRY = 1 ] || exit 1
+    fi
+    [ -e "/sys/class/net/$GOS_GROUP_DEV" ] || change ip link add "$GOS_GROUP_DEV" type dummy
+    ip -4 addr show dev "$GOS_GROUP_DEV" 2>/dev/null | grep -q " $GOS_GROUP_IP/32" || change ip addr replace "$GOS_GROUP_IP/32" dev "$GOS_GROUP_DEV"
+    ip link show "$GOS_GROUP_DEV" 2>/dev/null | grep -q '<[^>]*,UP' || change ip link set "$GOS_GROUP_DEV" up
+    iptables -C INPUT "${TAILSCALE_RULE[@]}" 2> /dev/null || change iptables -I INPUT "${TAILSCALE_RULE[@]}"
+    # replies to 192.168.49.x need no route of their own: GOS's default route is AOS (10.21.31.103)
+    ip route get "$GROUP_SUBNET_PREFIX.100" 2>/dev/null | grep -q "via $AOS " || log "warning: $GROUP_SUBNET_PREFIX.0/24 isn't routed via AOS ($(ip route get "$GROUP_SUBNET_PREFIX.100" | head -1))"
+}
+
+down() {
+    if [ -e "$DESKTOP_STATE" ] && grep -q '"written_by": *"nodongle"' "$DESKTOP_STATE"; then
+        change rm -f "$DESKTOP_STATE"
+    fi
+    while iptables -C INPUT "${TAILSCALE_RULE[@]}" 2> /dev/null; do
+        change iptables -D INPUT "${TAILSCALE_RULE[@]}"
+        [ $DRY = 1 ] && break
+    done
+    [ -e "/sys/class/net/$GOS_GROUP_DEV" ] && change ip link del "$GOS_GROUP_DEV"
+    true
+}
+
+case "${1:-}" in
+    up) up ;;
+    down) down ;;
+    *) sed -n '2,8p' "$0"; exit 2 ;;
+esac

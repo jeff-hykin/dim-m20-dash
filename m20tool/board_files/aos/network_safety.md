@@ -155,7 +155,7 @@ Only two things are stable: being on the internet, or someone being connected. E
   controller app, laptop) or an inbound TCP session that arrived over the hotspot or Tailscale (`countedInterfaces`).
   Anything wired never counts: the other boards on the internal switch, or a laptop on a direct Ethernet cable.
   Nobody → Wi-Fi Internet Discovery. It errs towards "nobody": a missed user can still get back in within the next
-  15 min window. 3 hotspot failures (failed starts or drops; a stable 15 min clears the count) → Wi-Fi Internet
+  15 min window. A Wi-Fi Direct client counts too (below). 3 hotspot failures (failed starts or drops; a stable 15 min clears the count) → Wi-Fi Internet
   Discovery, so a broken or flapping hotspot alternates with Wi-Fi tries instead of looping.
 - **Discovery (15 min):** takes the hotspot down, scans both bands, and tries saved networks in range first (highest
   `connection.autoconnect-priority` first, the order the phone app sets, then strongest), then open ones, strongest
@@ -170,6 +170,16 @@ Only two things are stable: being on the internet, or someone being connected. E
 - **Hard:** trouble → Wi-Fi Internet Discovery, fresh (bad list cleared, new 15 min).
 - **Wi-Fi No Internet** Soft/Hard still check internet every 15 min; if it shows up → Wi-Fi Internet Soft (new
   15 min clock). No inbound session (ssh, ...) over wlan0 for 15 min (`noInternetIdleMinutes`) → AP.
+- **Wi-Fi Direct clients (someone driving):** a phone on the robot's Wi-Fi Direct group counts as someone connected,
+  like a station on the hotspot: AP stays up, Wi-Fi No Internet stays, and while one is on, Discovery and Bumps hold
+  wlan0 as it is (no hotspot down, no scan, no join or rejoin; the Discovery clock starts over once they leave), so
+  the dog never hops networks (e.g. onto an open one) under a driver. The group is on GOS's USB dongle: the tool asks
+  GOS's Desktop over the wired LAN, `GET http://10.21.31.104:5555/gateways/desktop/net/wifi_direct/clients` (no
+  login; counts only: the group's stations and the peers with a TCP session to its address), every 5 s, beside the
+  loop so a slow or silent GOS never holds it up. Phones on the no-dongle group on AOS's own radio (below) are the
+  same kind of client: one count, `wifiDirect`, holds both. No answer, an error, or a station list
+  older than 10 s counts as nobody, after a 20 s grace for a client seen just before; an answer of nobody counts at
+  once. So the hold can only last while someone who can reach the robot is on the group.
 - **Any failure lands in AP:** an unexpected error inside the loop starts the hotspot. If the process dies or hangs
   (systemd watchdog, 15 min; the loop pings it every pass), `ExecStopPost` starts the hotspot unless it's already up,
   and `Restart=always` (no start limit, every 30 s) brings the tool back. A missing binary lands the same way.
@@ -177,13 +187,16 @@ Only two things are stable: being on the internet, or someone being connected. E
 ## System commands it runs
 
 `nmcli` (state, scan, join, AP down), `iw dev wlan0 station dump` (who is on the hotspot), `tailscale status` /
-`tailscale ping` (internet), and the vendor's `/opt/robot/scripts/board_resources/wifi/ap_start.sh start 5G`
+`tailscale ping` (internet), `iw dev <group> info` / `station dump` (the no-dongle group), an HTTP GET
+to GOS's Desktop (its Wi-Fi Direct clients), and the vendor's `/opt/robot/scripts/board_resources/wifi/ap_start.sh start 5G`
 (hotspot up the stock way). Inbound connections are read from `/proc/net/tcp`.
 
 ## Changing it
 
 - **Timers and limits** are in `config.json` (`apCheckMinutes`, `discoveryMinutes`, `softToHardMinutes`, `noInternetIdleMinutes`,
-  `joinHoldSeconds`, `onlineCheckSeconds`, `allowOpenNetworks`, `tailscalePingPeers`, ...). Edit, then `sudo systemctl restart network-safety` (this restarts the hotspot: see below).
+  `joinHoldSeconds`, `onlineCheckSeconds`, `allowOpenNetworks`, `tailscalePingPeers`, ...). Wi-Fi Direct:
+  `wifiDirectUrls` (the Desktops to ask; `[]` asks no one), `groupStateFile`, `wifiDirectPollSeconds`,
+  `wifiDirectTimeoutSeconds`, `wifiDirectGraceSeconds`, `wifiDirectStaleSeconds`. Edit, then `sudo systemctl restart network-safety` (this restarts the hotspot: see below).
 - **Add a Wi-Fi network:** `sudo nmcli connection add type wifi ifname wlan0 con-name <name> ssid <ssid>
   wifi-sec.key-mgmt wpa-psk wifi-sec.psk <password> connection.autoconnect no`. Saved networks must have
   autoconnect off, so NetworkManager never fights the hotspot on its own.
@@ -217,6 +230,14 @@ Only two things are stable: being on the internet, or someone being connected. E
   time sync (`ptp103.sh`) and eth2. Boot still brings the hotspot up, and this tool restarts it after that.
   Uninstalling this tool means restoring `host_start.sh` from `host_start.sh.orig-before-network-safety`, or the
   hotspot won't come back on its own after a radio hiccup.
+
+- **The no-dongle Wi-Fi Direct group** (`m20tool/board_files/nodongle`, off unless `nodongle_on.sh` ran): a P2P group
+  owner on `p2p0`, on `wlan0`'s channel. The radio allows one AP *or* one group owner, so while the group is up (its
+  `/run/nodongle/group.json`, `groupStateFile`) the hotspot can't start: AP mode then keeps the group as the way in
+  instead of starting the hotspot, and ExecStopPost skips `ap_start.sh`. Phones on the group count as "someone
+  connected" (Wi-Fi Direct clients, like GOS's group's: they also hold wlan0 as it is, so its channel stays; and
+  inbound sessions on `p2p0`). This tool never changes `p2p0`; the group follows `wlan0`'s
+  channel by itself.
 
 ## Risks
 
