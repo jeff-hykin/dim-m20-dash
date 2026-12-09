@@ -5,7 +5,7 @@
 // router, AOS's start.service (PTP, Wi-Fi, eth2, log cleanup) without its RTSP camera server (it holds /dev/video0 and
 // /dev/video2), and GOS's m20-autostart.service, which launches the m20 blueprint through DimOS Desktop once the three
 // Hosts are up (the run charges the dog: the controller enables charging only while m20 runs). ctrlmcu (fans, LEDs,
-// lidar power) stays until dimos's M20CtrlMcu replaces it.
+// lidar power) goes too once GOS's dimos checkout runs M20CtrlMcu in its place; with an older checkout it stays.
 //
 // --now also switches the running dog: rust stops the vendor units (only while the dog is down or docked), swaps NOS's
 // Host to the router, restarts the Hosts and launches m20; vendor stops the run and starts the vendor units.
@@ -30,8 +30,18 @@ export const RUST_RUN_ARGS = [
 /** on GOS, yours: more `dimos run m20` args (one per line, # comments), e.g. the premap, which m20 asks for at launch */
 export const RUN_ARGS_FILE = "/home/user/.config/m20tool/m20_run_args"
 
-/** the vendor units rust mode stops, in stop order (vendor mode starts them in reverse): rust_mode's but ctrlmcu */
-export const SWITCH_UNITS = VENDOR_UNITS.filter((u) => u.unit !== "ctrlmcu.service")
+/** the vendor units rust mode stops, in stop order (vendor mode starts them in reverse): ctrlmcu only once dimos's
+ * M20CtrlMcu takes /dev/ttyS3 in its place (vendor mode starts every one) */
+export const switchUnits = (ctrlmcuReplaced: boolean) =>
+    VENDOR_UNITS.filter((u) => ctrlmcuReplaced || u.unit !== "ctrlmcu.service")
+const M20_BLUEPRINT = `${DIMOS_CHECKOUT}/dimos/robot/deeprobotics/m20/blueprints/m20.py`
+/** GOS's checkout runs M20CtrlMcu (fans, LEDs, lidar power) in ctrlmcu's place, and the run args don't turn it off */
+export async function dimosRunsCtrlmcu(dog: Pick<Dog, "exec" | "readRunArgs">): Promise<boolean> {
+    if (runArgs(dog.readRunArgs()).some((arg) => /^M20CtrlMcu=(?!dimos$)/.test(arg))) {
+        return false
+    }
+    return (await dog.exec("GOS", `grep -q M20CtrlMcu.blueprint ${M20_BLUEPRINT}`, false)).code === 0
+}
 /** vendor processes that run no robot code (logs only): off at boot too */
 const LOG_ONLY: { board: BoardName; unit: string }[] = [
     { board: "GOS", unit: "rte_checker.service" },
@@ -64,8 +74,10 @@ WantedBy=multi-user.target
 const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`
 
 /** The root script for one board: idempotent; enable / disable and files only, then a daemon-reload. */
-export function bootScript(board: BoardName, mode: BootMode): string {
-    const units = [...SWITCH_UNITS, ...LOG_ONLY].filter((u) => u.board === board).map((u) => u.unit)
+export function bootScript(board: BoardName, mode: BootMode, ctrlmcuReplaced: boolean): string {
+    const units = [...switchUnits(mode === "vendor" || ctrlmcuReplaced), ...LOG_ONLY]
+        .filter((u) => u.board === board)
+        .map((u) => u.unit)
     const verb = mode === "rust" ? "disable" : "enable"
     const lines = [
         "set -eu",
@@ -182,7 +194,12 @@ const REVISION =
     `c=$(git -C ${DIMOS_CHECKOUT} rev-parse HEAD) && d=$(git -C ${DIMOS_CHECKOUT} diff HEAD --full-index --no-ext-diff --no-color) && if [ -n "$d" ]; then echo "$c+$(printf '%s' "$d" | sha256sum | cut -c1-8)"; else echo "$c"; fi`
 
 /** Switches the running dog (what rust_on.sh / vendor_on.sh did). Stops at the first failure. */
-export async function switchNow(mode: BootMode, dog: Dog, out: (line: string) => void): Promise<number> {
+export async function switchNow(
+    mode: BootMode,
+    dog: Dog,
+    ctrlmcuReplaced: boolean,
+    out: (line: string) => void,
+): Promise<number> {
     const run = async (board: BoardName, command: string, root = true) => {
         const result = await dog.exec(board, command, root)
         if (result.code !== 0) {
@@ -217,7 +234,7 @@ export async function switchNow(mode: BootMode, dog: Dog, out: (line: string) =>
                 "AOS",
                 "systemctl stop m20-shadow-guard.service m20-shadow.service m20-camera.service 2>/dev/null; true",
             )
-            for (const u of SWITCH_UNITS) {
+            for (const u of switchUnits(ctrlmcuReplaced)) {
                 await run(u.board, `systemctl stop ${u.unit}`)
                 out(`stopped ${u.board} ${u.unit}`)
                 if (u.unit === "drdds-zenoh-bridge.service") {
@@ -243,7 +260,7 @@ export async function switchNow(mode: BootMode, dog: Dog, out: (line: string) =>
             out("controller still up: SIGKILL")
             await run("AOS", `kill -9 ${left.split("\n").join(" ")}`)
         }
-        for (const u of [...SWITCH_UNITS].reverse()) {
+        for (const u of [...switchUnits(true)].reverse()) {
             if (u.unit === "drdds-zenoh-bridge.service") {
                 await run("NOS", "systemctl stop dimos-host-router.service")
             }
@@ -272,17 +289,25 @@ export async function bootMode(
     options: { dryRun: boolean; now?: boolean },
     out: (line: string) => void,
 ): Promise<number> {
+    const ctrlmcuReplaced = mode === "rust" && await dimosRunsCtrlmcu(dog)
+    if (mode === "rust") {
+        out(
+            ctrlmcuReplaced
+                ? "ctrlmcu off too: dimos's M20CtrlMcu runs the fans, LEDs and lidar power"
+                : "ctrlmcu kept: GOS's dimos checkout has no M20CtrlMcu (or the run args turn it off)",
+        )
+    }
     if (options.now && options.dryRun) {
         out(`--now would also switch the running dog to ${mode} mode`)
     } else if (options.now) {
-        const code = await switchNow(mode, dog, out)
+        const code = await switchNow(mode, dog, ctrlmcuReplaced, out)
         if (code !== 0) {
             out("the next boot is unchanged")
             return code
         }
     }
     for (const board of ["GOS", "AOS", "NOS"] as const) {
-        const script = bootScript(board, mode)
+        const script = bootScript(board, mode, ctrlmcuReplaced)
         if (options.dryRun) {
             out(`${board} (root):\n${script}\n`)
             continue

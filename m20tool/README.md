@@ -222,8 +222,9 @@ lidar-network port (10.21.33.106:7448) and listens only there; NOS dials GOS:744
 else dials: the drdds-zenoh-bridge in vendor mode (NOS's Host is `dimos-host` on :7448), NOS's `dimos-host-router` in
 rust mode. A `dimos run` on GOS dials GOS's own Host (tcp/127.0.0.1:7447).
 
-`m20tool boot_mode rust` sets the next boot: the vendor units below (`SWITCH_UNITS`: rust_mode's but ctrlmcu) and the
-log-only rte_checker / serial-logger disabled (not masked, so `boot_mode vendor --now` can still start them), NOS's
+`m20tool boot_mode rust` sets the next boot: the vendor units below (`switchUnits`: rust_mode's, ctrlmcu only when GOS's
+dimos checkout runs `M20CtrlMcu` on AOS's /dev/ttyS3 and the run args don't pick `M20CtrlMcu=off`) and the log-only
+rte_checker / serial-logger disabled (not masked, so `boot_mode vendor --now` can still start them), NOS's
 `dimos-host-router` enabled in `dimos-host`'s place, AOS's start.service (PTP, Wi-Fi, eth2, log cleanup) through a
 drop-in that leaves out the vendor RTSP camera server (it holds /dev/video0 and /dev/video2), and GOS's
 `m20-autostart.service`, which runs `m20tool launch_m20 --wait 900` at boot: once GOS, AOS and NOS's Hosts answer on the
