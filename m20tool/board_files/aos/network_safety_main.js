@@ -37,6 +37,9 @@ const defaults = {
     // after the check right after joining, internet is only re-checked this often
     onlineCheckSeconds: 900,
     allowOpenNetworks: true,
+    // never joined, by this program or by NetworkManager's own autoconnect (their profiles get autoconnect=no, and a
+    // connection to one is taken down); matched without case. xfinitywifi: the 8821cu driver hard-hung AOS joining it
+    ssidBlacklist: ["xfinitywifi"],
     // tailscale peers to ping; empty means "tailscale reports itself online"
     tailscalePingPeers: [],
     pollSeconds: 5,
@@ -151,6 +154,10 @@ function readConfig() {
             }
             if (!modes.includes(config.savedMode)) {
                 config.savedMode = "ap"
+            }
+            if (!Array.isArray(config.ssidBlacklist) || !config.ssidBlacklist.every((ssid) => typeof ssid == "string")) {
+                log("config: ssidBlacklist is not a list of SSIDs, using the default one")
+                config.ssidBlacklist = defaults.ssidBlacklist
             }
             if (!Array.isArray(config.wifiDirectUrls) || !config.wifiDirectUrls.every((url) => typeof url == "string")) {
                 log("config: wifiDirectUrls is not a list of URLs, asking no one")
@@ -412,6 +419,61 @@ async function startAp(config) {
     return false
 }
 
+/** Whether `ssid` is on the config's blacklist (no case). */
+const blacklisted = (config, ssid) => config.ssidBlacklist.some((entry) => entry.toLowerCase() == ssid.toLowerCase())
+
+/** Each Wi-Fi profile's SSID by UUID (profiles rarely change, so each is read once). */
+const profileSsids = new Map()
+
+/**
+ * NetworkManager never joins a blacklisted SSID on its own: every Wi-Fi profile for one gets autoconnect=no, and one
+ * that's up (or coming up) is taken down. Every pass, on both roles; one nmcli listing, plus an SSID read per new profile.
+ */
+async function enforceBlacklist(config) {
+    if (config.ssidBlacklist.length == 0) {
+        return
+    }
+    const listing = await run(["nmcli", "-t", "-e", "no", "-f", "NAME,UUID,TYPE,AUTOCONNECT,ACTIVE", "connection", "show"])
+    if (listing.code != 0) {
+        return
+    }
+    const hits = []
+    for (const line of listing.out.split("\n")) {
+        // NAME may hold ':' (unescaped with -e no); the other four never do
+        const fields = line.split(":")
+        if (fields.length < 5) {
+            continue
+        }
+        const [uuid, type, autoconnect, active] = fields.slice(-4)
+        const name = fields.slice(0, -4).join(":")
+        if (type != "802-11-wireless" || !uuid) {
+            continue
+        }
+        if (!profileSsids.has(uuid)) {
+            const read = await run(["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", "uuid", uuid])
+            if (read.code != 0) {
+                continue
+            }
+            profileSsids.set(uuid, read.out.trim())
+        }
+        const ssid = profileSsids.get(uuid)
+        if (blacklisted(config, ssid)) {
+            hits.push({ name, uuid, ssid, autoconnect, active })
+        }
+    }
+    noteInput("blacklisted profiles", hits)
+    for (const hit of hits) {
+        if (hit.autoconnect != "no") {
+            log(`blacklist: ${hit.ssid} (${hit.name}): autoconnect off`)
+            await change(["nmcli", "connection", "modify", "uuid", hit.uuid, "connection.autoconnect", "no"])
+        }
+        if (hit.active == "yes") {
+            log(`blacklist: ${hit.ssid} (${hit.name}) is up: taking it down`)
+            await change(["nmcli", "connection", "down", "uuid", hit.uuid])
+        }
+    }
+}
+
 /** Saved profiles in range (highest priority, then strongest, first), then open networks, strongest first; both bands; none in `bad`. */
 async function candidates(config, bad) {
     const listing = await run(
@@ -437,11 +499,15 @@ async function candidates(config, bad) {
         if (strongest.has(ssid)) {
             // the order set from the phone app (Desktop's networking manager), higher first; NetworkManager's 0 unset
             const priority = Number((await run(["nmcli", "-g", "connection.autoconnect-priority", "connection", "show", name])).out.trim()) || 0
-            saved.push({ ...strongest.get(ssid), profile: name, priority })
+            if (!blacklisted(config, ssid)) {
+                saved.push({ ...strongest.get(ssid), profile: name, priority })
+            }
             strongest.delete(ssid)
         }
     }
-    const open = config.allowOpenNetworks ? [...strongest.values()].filter((network) => network.open) : []
+    const open = config.allowOpenNetworks
+        ? [...strongest.values()].filter((network) => network.open && !blacklisted(config, network.ssid))
+        : []
     return noteInput(
         "candidates",
         [...saved.sort((a, b) => b.priority - a.priority || b.signal - a.signal), ...open].filter((network) => !bad.has(network.ssid)),
@@ -449,6 +515,13 @@ async function candidates(config, bad) {
 }
 
 async function join(config, network) {
+    const profileSsid = network.profile
+        ? (await run(["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", network.profile])).out.trim()
+        : ""
+    if (blacklisted(config, network.ssid) || blacklisted(config, profileSsid)) {
+        log(`not joining ${network.ssid}: on the blacklist`)
+        return false
+    }
     log(`joining ${network.ssid} (${network.profile ? `saved ${network.profile}` : "open"}, ${network.freq}, signal ${network.signal})`)
     const argv = network.profile
         ? ["nmcli", "connection", "up", network.profile, "ifname", config.iface]
@@ -654,6 +727,9 @@ async function requestConnect(config, request) {
     }
     if (password && !(password.length >= 8 && password.length <= 63)) {
         return { ok: false, error: "a WPA password is 8 to 63 characters" }
+    }
+    if (blacklisted(config, ssid)) {
+        return { ok: false, error: `${ssid} is on network-safety's blacklist (ssidBlacklist in its config.json)` }
     }
     const [hotspot] = await nmcliFields(config.apConnection, ["802-11-wireless.ssid"])
     if (ssid == hotspot) {
@@ -938,6 +1014,7 @@ async function serveGos(config) {
     let loggedState = null
     while (true) {
         await watchdogPing()
+        await enforceBlacklist(config)
         try {
             dev = internalInterface(config)
             if (dev) {
@@ -1096,6 +1173,7 @@ async function serve(config) {
             log(`state: ${loggedState ?? "Boot"} -> ${label}`)
             loggedState = label
         }
+        await enforceBlacklist(config)
         writeState(config, { state: label, savedMode: config.savedMode, wlan0: await wlanState(config) })
         try {
             if (state == "APDiscovery") {

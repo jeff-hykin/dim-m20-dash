@@ -104,6 +104,8 @@ the later ones need stops it: this computer's key on GOS / AOS, and network-safe
    - the vendor's hotspot babysitter off: `host_start.sh`'s `loop_start_ap.sh` line commented out after a backup
      (`host_start.sh.orig-before-network-safety`); an older dead-man / hotspot-off flag undone.
    - network-safety on AOS (hotspot or Wi-Fi, always falling back to the hotspot; Deno 2.9.8 at /usr/local/bin/deno).
+     It never joins an SSID on `ssidBlacklist` in its config.json (default `xfinitywifi`, which hard-hung AOS's 8821cu
+     driver): those profiles get autoconnect off and are taken down if NetworkManager brings one up, on GOS too.
    - the DDS-flood firewall: UDP 7400-7700 dropped on wlan0 (INPUT, OUTPUT, FORWARD), in `office-nat`, which also shares
      AOS's Wi-Fi with GOS/NOS.
    - Tailscale on GOS (`m20-gos`) and AOS (`m20-aos`): the latest arm64 tarball, then `tailscale up` prints a login

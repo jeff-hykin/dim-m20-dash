@@ -31,6 +31,13 @@ case "$args" in
     if [ -n "$conn" ] && [ -n "$FLAKY_EVERY" ] && [ "$conn" != myap50G ] && [ $((shows % FLAKY_EVERY)) -eq 0 ]; then echo "30 (disconnected)"; echo ""; : > $D/conn; exit 0; fi
     if [ -n "$conn" ]; then echo "100 (connected)"; echo "$conn"; else echo "30 (disconnected)"; echo ""; fi ;;
   *"wifi list"*) printf '%b\\n' "\${NS_VISIBLE:-70:5180 MHz::OpenNet\\n50:2412 MHz:WPA2:Locked}" ;;
+  *"NAME,UUID,TYPE,AUTOCONNECT,ACTIVE"*)
+    # NS_FULL: name:uuid:type:autoconnect, one per line; autoconnect as modified since, active = the current connection
+    printf '%b\\n' "$NS_FULL" | while IFS=: read -r n u t a; do
+      [ -z "$n" ] && continue; [ -e $D/ac_$u ] && a=$(cat $D/ac_$u)
+      if [ "$n" = "$conn" ]; then act=yes; else act=no; fi; echo "$n:$u:$t:$a:$act"; done ;;
+  *"connection modify uuid"*) echo "$6" > $D/ac_$4 ;;
+  *"connection down uuid"*) : > $D/conn ;;
   *"-g connection.autoconnect-priority"*) name="\${args#*connection show }"; v="NS_PRIO_\${name//[^A-Za-z0-9]/_}"; echo "\${!v:-0}" ;;
   *"-g 802-11-wireless.ssid"*) name="\${args#*connection show }"; v="NS_SSID_\${name//[^A-Za-z0-9]/_}"; echo "\${!v}" ;;
   *"connection show"*) echo "myap50G:802-11-wireless"; [ -n "$NS_PROFILES" ] && printf '%b\\n' "$NS_PROFILES" ;;
@@ -125,6 +132,34 @@ const SCENARIOS: Scenario[] = [
         },
         seconds: 12,
         reaches: "wifiInternet.Soft (FarNet)",
+    },
+    {
+        name: "blacklist: on xfinitywifi (NetworkManager's autoconnect), it's taken down and never picked",
+        savedMode: "wifiInternet",
+        connectedTo: "xfinity-prof",
+        env: {
+            TS_ONLINE: "1",
+            NS_FULL: "xfinity-prof:xf1:802-11-wireless:yes\\nother:o1:802-11-wireless:yes",
+            NS_SSID_uuid_xf1: "xfinitywifi",
+            NS_SSID_uuid_o1: "SomethingElse",
+            NS_PROFILES: "xfinity-prof:802-11-wireless",
+            NS_SSID_xfinity_prof: "xfinitywifi",
+            NS_VISIBLE: "90:2412 MHz::xfinitywifi\\n95:2437 MHz::XFINITYWIFI\\n60:5180 MHz::OpenNet",
+        },
+        seconds: 15,
+        reaches: "wifiInternet.Soft (OpenNet)",
+        expect: (real, dry) => {
+            // it boots on xfinity-prof (NetworkManager joined it); after that, never back on it
+            const back = real.states.slice(1).filter((s) => /-> \w+\.(Soft|Hard) \(xfinity/i.test(s))
+            assertEquals(back, [], real.states.join(" | "))
+            assert(
+                dry.would.includes("nmcli connection modify uuid xf1 connection.autoconnect no"),
+                dry.would.join(" | "),
+            )
+            assert(dry.would.includes("nmcli connection down uuid xf1"), dry.would.join(" | "))
+            assert(!dry.would.some((w) => w.includes("o1")), "a profile not on the blacklist is left alone")
+            assert(!dry.would.some((w) => /connect .*xfinity|up xfinity/i.test(w)), dry.would.join(" | "))
+        },
     },
     {
         name: "no-dongle group up, a phone on it (no hotspot: the group is the way in)",
