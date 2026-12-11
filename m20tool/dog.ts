@@ -1,7 +1,7 @@
 // Facts about a Deep Robotics M20 (Lynx) and the way we set them up: addresses, logins, which board is which.
 import { registerSecret } from "./scripts.ts"
 
-export const VERSION = "0.3.32"
+export const VERSION = "0.3.33"
 export const REPO = "jeff-hykin/dim-m20-dash"
 export const RELEASE_TAG = `m20tool-v${VERSION}`
 export const INSTALL_ONE_LINER = `curl -fsSL https://raw.githubusercontent.com/${REPO}/main/m20tool/install.sh | sh`
@@ -88,6 +88,8 @@ COMMANDS
   m20tool charge_reset                                     clear a charging task stuck in error (it keeps making the robot lie down)
   m20tool restart_basic_server                             restart the vendor's command hub on AOS (the legs keep standing)
   m20tool restart_rl_deploy --yes                          restart the vendor's walking controller on AOS (THE ROBOT DROPS)
+  m20tool update                                           the vendor's software update: what changes (then set-key, download,
+                                                           apply nos|gos|aos|ecan or all, rollback; m20tool update --help)
   A dog whose passwords were changed: every command takes --board-password <password> (default ${BOARD_PASSWORD}, the
   boards' login and AOS's sudo) and --hotspot-password <password> (default ${HOTSPOT_PASSWORD}); an override never prints.
   The robot commands work on GOS and AOS with no arguments (basic_server is ${AOS_IP}); on a laptop they talk to

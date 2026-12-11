@@ -35,6 +35,23 @@ import { compiled } from "./install.ts"
 import { exec as localExec } from "./board.ts"
 import { boardExec, describeStates, type Mode, query, type RobotState, switchMode, thisBoard } from "./modes.ts"
 import { type BootMode, bootMode, type Dog, launchM20, M20_RUN, m20Run, RUN_ARGS_FILE } from "./boot_mode.ts"
+import {
+    applyAll,
+    applyStep,
+    boardsFrom,
+    changes,
+    type CloudKey,
+    dogIo,
+    download,
+    KEY_FILE,
+    parseKey,
+    pickRelease,
+    rollback,
+    setKey,
+    type Step,
+    STEPS,
+    type UpdateIo,
+} from "./vendor_update.ts"
 
 const HOME = Deno.env.get("HOME") ?? "."
 const onBoard = () => Deno.networkInterfaces().some((i) => i.address.startsWith("10.21.31."))
@@ -90,7 +107,8 @@ async function overSsh(name: string, options: RobotOptions, extra: string[] = []
     const forward = passwords.board !== BOARD_PASSWORD
     console.error(
         `(${
-            extra.length || ["mode", "launch_m20"].includes(name) || name.startsWith("boot_mode")
+            extra.length || ["mode", "launch_m20"].includes(name) || name.startsWith("boot_mode") ||
+                name.startsWith("update")
                 ? "not on the dog"
                 : "basic_server doesn't answer from here"
         }: running \`${remote}\` on GOS, ${gos.target})`,
@@ -430,6 +448,174 @@ cli.command(
             exitCode = await m20Run(readRunArgs, console.log)
         }),
 )
+
+type UpdateFlags = {
+    dryRun?: boolean
+    release?: string
+    timeout?: number
+    lang?: string
+    from?: string
+    app?: boolean
+    keyFile?: string
+}
+
+/** The update command's own args again, for running it on GOS. */
+function updateArgs(flags: UpdateFlags): string[] {
+    return [
+        ...(flags.dryRun ? ["--dry-run"] : []),
+        ...(flags.release ? ["--release", flags.release] : []),
+        ...(flags.timeout ? ["--timeout", `${flags.timeout}`] : []),
+        ...(flags.lang ? ["--lang", flags.lang] : []),
+        ...(flags.from ? ["--from", flags.from] : []),
+        ...(flags.app ? ["--app"] : []),
+    ]
+}
+
+/** The update runs on GOS (AOS reboots during it): there, run it; anywhere else, the same command on GOS over ssh. */
+async function onGos(
+    name: string,
+    flags: UpdateFlags,
+    action: (io: UpdateIo) => Promise<number>,
+): Promise<number> {
+    if (thisBoard(Deno.networkInterfaces().map((i) => i.address)) !== "GOS") {
+        return await overSsh(`update ${name}`, {}, updateArgs(flags))
+    }
+    try {
+        return await action(dogIo(boardsFrom("GOS"), console.log))
+    } catch (error) {
+        console.error((error as Error).message)
+        return 1
+    }
+}
+
+/** the access and secret key: from --key-file (JSON), else typed (the secret without echo) */
+async function readCloudKey(keyFile?: string): Promise<CloudKey> {
+    if (keyFile) {
+        return parseKey(await Deno.readTextFile(keyFile))
+    }
+    const accessKey = prompt("the cloud's access key (the vendor app's OtaCloudUtils assesskey):") ?? ""
+    await Deno.stdout.write(new TextEncoder().encode("its secret key (skey, not shown): "))
+    Deno.stdin.setRaw(true)
+    const bytes: number[] = []
+    try {
+        const one = new Uint8Array(1)
+        while ((await Deno.stdin.read(one)) !== null && one[0] !== 13 && one[0] !== 10) {
+            bytes.push(one[0])
+        }
+    } finally {
+        Deno.stdin.setRaw(false)
+        console.log("")
+    }
+    return parseKey(JSON.stringify({ accessKey, secretKey: new TextDecoder().decode(new Uint8Array(bytes)) }))
+}
+
+const timeoutOption = ["--timeout <minutes:number>", "Wait this long for each install (default 40 min)"] as const
+const releaseOption = ["--release <version:string>", "A staged release (default: the newest staged one)"] as const
+const updateCommand = new Command()
+    .description(
+        "The vendor's software update (Deep Robotics OTA, as their Android app does it): changes, set-key, download, apply <nos|gos|aos|ecan>, all, rollback. Runs on GOS (a laptop runs it there over ssh)",
+    )
+    .option("--release <version:string>", "Compare with this staged release instead of the cloud's")
+    .option("--lang <lang:string>", "The release notes' language (en, zh)")
+    .action(async (flags: UpdateFlags) => {
+        exitCode = await onGos("changes", flags, (io) => changes(io, { release: flags.release, lang: flags.lang }))
+    })
+    .command(
+        "changes",
+        "What an update changes: the dog's release vs the cloud's (or --release): versions, packages, motor firmware, app, notes. Read-only",
+    )
+    .option("--release <version:string>", "Compare with this staged release instead of the cloud's")
+    .option("--lang <lang:string>", "The release notes' language (en, zh)")
+    .action(async (flags: UpdateFlags) => {
+        exitCode = await onGos("changes", flags, (io) => changes(io, { release: flags.release, lang: flags.lang }))
+    })
+    .command("set-key", `One-time: put the vendor cloud's access + secret key on AOS (${KEY_FILE}, root only)`)
+    .option("--key-file <path:string>", 'A JSON file {"accessKey": ..., "secretKey": ...} (default: asks)')
+    .option("--dry-run", "Print the command, change nothing")
+    .action(async (flags: UpdateFlags) => {
+        const key = await readCloudKey(flags.keyFile)
+        const here = thisBoard(Deno.networkInterfaces().map((i) => i.address))
+        let io: UpdateIo
+        if (here) {
+            io = dogIo(boardsFrom(here), console.log)
+        } else {
+            const dog = await findDog({})
+            if (!dog) {
+                console.error("can't reach GOS: see m20tool help")
+                exitCode = 1
+                return
+            }
+            io = dogIo({ GOS: dog.gos, AOS: dog.aos, NOS: dog.nos }, console.log)
+        }
+        exitCode = await setKey(io, key, !!flags.dryRun)
+    })
+    .command(
+        "download",
+        "Stage a release on AOS (/var/opt/robot/data/ota_<version>): the cloud's newest, or --from a folder on GOS; md5-checked",
+    )
+    .option("--from <dir:string>", "A folder on GOS with release_note.json and the .debs (named <deb> or <HOST>_<deb>)")
+    .option("--app", "Also stage the handheld controller's apk")
+    .option("--dry-run", "Check and print, download nothing")
+    .action(async (flags: UpdateFlags) => {
+        exitCode = await onGos(
+            "download",
+            flags,
+            (io) => download(io, { from: flags.from, app: flags.app, dryRun: flags.dryRun }),
+        )
+    })
+    .command(
+        "apply",
+        "Install one part of a staged release, after its checks and your typed confirmation: nos, gos, aos (reboots AOS), ecan (the motor firmware), in that order",
+    )
+    .arguments("<step:string>")
+    .option(...releaseOption)
+    .option(...timeoutOption)
+    .option("--dry-run", "Run the checks and print what it would run, change nothing")
+    .action(async (flags: UpdateFlags, step: string) => {
+        if (!STEPS.includes(step as Step)) {
+            console.error(`apply takes ${STEPS.join(", ")}`)
+            exitCode = 1
+            return
+        }
+        exitCode = await onGos(
+            `apply ${step}`,
+            flags,
+            async (io) =>
+                await applyStep(io, step as Step, await pickRelease(io, flags.release), {
+                    dryRun: flags.dryRun,
+                    timeoutMinutes: flags.timeout,
+                }),
+        )
+    })
+    .command(
+        "all",
+        "Install a staged release: NOS, GOS, AOS, then the motor firmware, each confirmed and verified before the next; stops at the first failure",
+    )
+    .option(...releaseOption)
+    .option(...timeoutOption)
+    .option("--dry-run", "Run every check and print what it would run, change nothing")
+    .action(async (flags: UpdateFlags) => {
+        exitCode = await onGos(
+            "all",
+            flags,
+            (io) => applyAll(io, { dryRun: flags.dryRun, release: flags.release, timeoutMinutes: flags.timeout }),
+        )
+    })
+    .command(
+        "rollback",
+        "Put back the release the dog ran before the last update (saved on AOS when it started), the same way as all",
+    )
+    .option("--release <version:string>", "Go to this staged release instead")
+    .option(...timeoutOption)
+    .option("--dry-run", "Run every check and print what it would run, change nothing")
+    .action(async (flags: UpdateFlags) => {
+        exitCode = await onGos(
+            "rollback",
+            flags,
+            (io) => rollback(io, { dryRun: flags.dryRun, release: flags.release, timeoutMinutes: flags.timeout }),
+        )
+    })
+cli.command("update", updateCommand)
 
 for (const [name, info] of Object.entries(COMMANDS)) {
     let command = new Command()
