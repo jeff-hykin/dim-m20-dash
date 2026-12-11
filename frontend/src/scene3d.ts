@@ -1,9 +1,12 @@
 // The 3D view (G1 Ctrl's lidar scene, scenes.ts, grown into a map view): the local map (map frame, faint), the live
 // lidar scan (slam_body_points, body frame, placed at the robot's pose), the robot as a box with a heading arrow, and its
-// recent trail. z up. Follow mode keeps the camera on the robot. Colors are theme tokens, re-read on `dim-theme`.
+// recent trail. z up. Follow mode keeps the camera on the robot. Colors are the theme's values (dim-app onTheme), re-read on a theme change.
 import * as THREE from "three"
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js"
 import type { Cloud, Pose } from "./live.ts"
+import { onTheme } from "./dim-app/source/theme.js"
+
+type ThemeValues = Record<string, { css: string }>
 
 const MAX_SCAN = 40_000
 const MAX_MAP = 150_000
@@ -11,9 +14,9 @@ const TRAIL = 600
 
 const colorProbe = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!
 
-function tokenColor(name: string, fallback = "#7aa2ff") {
+function tokenColor(values: ThemeValues, name: string, fallback = "#7aa2ff") { // theme-ok: fallback only, when a theme lacks the variable
     colorProbe.clearRect(0, 0, 1, 1)
-    colorProbe.fillStyle = getComputedStyle(document.body).getPropertyValue(name).trim() || fallback
+    colorProbe.fillStyle = values[name]?.css || fallback
     colorProbe.fillRect(0, 0, 1, 1)
     const [r, g, b] = colorProbe.getImageData(0, 0, 1, 1).data
     return new THREE.Color().setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace)
@@ -109,12 +112,12 @@ export function createScene3D(canvas: HTMLCanvasElement) {
     }
     let lastScan: Cloud | null = null
     let lastMap: Cloud | null = null
-    const theme = () => {
-        const primary = tokenColor("--primary")
-        const info = tokenColor("--info", "#7fd4ff")
-        const muted = tokenColor("--muted-fg", "#8a93a6")
+    const theme = (values: ThemeValues) => {
+        const primary = tokenColor(values, "--dimos-desktop--primary--fg--accent")
+        const info = tokenColor(values, "--dimos-desktop--primary--fg--info", "#7fd4ff") // theme-ok: fallback only, when a theme lacks the variable
+        const muted = tokenColor(values, "--dimos-desktop--primary--fg--muted", "#8a93a6") // theme-ok: fallback only, when a theme lacks the variable
         robotMaterial.color.copy(primary)
-        ;(edges.material as THREE.LineBasicMaterial).color.copy(tokenColor("--fg", "#e6eaf2"))
+        ;(edges.material as THREE.LineBasicMaterial).color.copy(tokenColor(values, "--dimos-desktop--primary--fg--normal", "#e6eaf2")) // theme-ok: fallback only, when a theme lacks the variable
         ;(arrow.material as THREE.MeshBasicMaterial).color.copy(info)
         trailMaterial.color.copy(info)
         colors = { low: primary, high: info, mapLow: muted.clone().multiplyScalar(0.6), mapHigh: muted }
@@ -125,8 +128,8 @@ export function createScene3D(canvas: HTMLCanvasElement) {
         grid = new THREE.GridHelper(
             40,
             40,
-            tokenColor("--scene-grid-major", "#2a3142"),
-            tokenColor("--scene-grid", "#1a1f2b"),
+            tokenColor(values, "--dimos-desktop--view--grid-major", "#2a3142"), // theme-ok: fallback only, when a theme lacks the variable
+            tokenColor(values, "--dimos-desktop--view--grid", "#1a1f2b"), // theme-ok: fallback only, when a theme lacks the variable
         )
         grid.rotation.x = Math.PI / 2
         scene.add(grid)
@@ -159,8 +162,7 @@ export function createScene3D(canvas: HTMLCanvasElement) {
         renderer.render(scene, camera)
         frame = requestAnimationFrame(loop)
     }
-    addEventListener("dim-theme", theme)
-    theme()
+    const offTheme = onTheme(({ values }) => theme(values))
     resize()
     frame = requestAnimationFrame(loop)
 
@@ -200,7 +202,7 @@ export function createScene3D(canvas: HTMLCanvasElement) {
         dispose() {
             cancelAnimationFrame(frame)
             observer.disconnect()
-            removeEventListener("dim-theme", theme)
+            offTheme()
             controls.dispose()
             renderer.dispose()
         },

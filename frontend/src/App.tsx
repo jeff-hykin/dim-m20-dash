@@ -384,7 +384,7 @@ function BoardRow({ board, now }: { board: Board; now: number }) {
         const x = (t: number) => width - ((now - t) / 1000 / CHART_SECONDS) * width
         const y = (percent: number) => height - (percent / 100) * (height - 2) - 1
         const history = board.history ?? []
-        context.strokeStyle = style.getPropertyValue("--primary").trim() || "#7aa2ff"
+        context.strokeStyle = style.getPropertyValue("--dimos-desktop--primary--fg--accent").trim() || "#7aa2ff" // theme-ok: fallback only, when a theme lacks the variable
         context.lineWidth = 1.5
         context.beginPath()
         let started = false

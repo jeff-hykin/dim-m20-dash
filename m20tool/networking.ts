@@ -363,7 +363,7 @@ const WRITES = ["connect", "forget", "priority", "power-save"]
 /** argv -> the request; null: not a valid one */
 export function parse(argv: string[]): Params | null {
     const args = [...argv]
-    const at = args.indexOf("--card")
+    const at = args.indexOf("--card") // theme-ok: a CLI flag, not a CSS variable
     let card: string | undefined
     if (at >= 0) {
         card = args.splice(at, 2)[1]
@@ -617,7 +617,7 @@ async function asRoot(p: Params): Promise<unknown> {
     Deno.writeTextFileSync(result, "")
     try {
         Deno.writeTextFileSync(input, JSON.stringify(p), { mode: 0o600 })
-        const argv = [...self(), "networking-manager", "--local", "--input", input, "--result", result]
+        const argv = [...self(), "networking-manager", "--local", "--input", input, "--result", result] // theme-ok: a CLI flag, not a CSS variable
         // a connect finishes in network-safety's loop even if this ssh drops
         const unit = argv
         const done = isRoot() ? await run(unit) : await run(["sudo", "-S", "-p", "", ...unit], `${BOARD_PASSWORD}\n`)
@@ -652,7 +652,7 @@ async function local(args: string[]): Promise<number> {
         const at = args.indexOf(name)
         return at >= 0 ? args.splice(at, 2)[1] : undefined
     }
-    const inputFile = flag("--input")
+    const inputFile = flag("--input") // theme-ok: a CLI flag, not a CSS variable
     const resultFile = flag("--result")
     if (inputFile && resultFile) {
         const p: Params = JSON.parse(Deno.readTextFileSync(inputFile))

@@ -1,5 +1,6 @@
 title: M20 Ctrl
-spec-version: v1.6
+spec-version: v1.9
+theme: 2
 version: 0.3.10
 uses:
   '@dimos-gateway':

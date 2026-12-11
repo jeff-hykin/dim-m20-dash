@@ -28,7 +28,7 @@ async function asRoot(args: string[], password: string, params?: Params): Promis
     }
     try {
         const child = new Deno.Command("sudo", {
-            args: ["-S", "-p", "", Deno.execPath(), "board-step", ...args, ...(input ? ["--input", input] : [])],
+            args: ["-S", "-p", "", Deno.execPath(), "board-step", ...args, ...(input ? ["--input", input] : [])], // theme-ok: a CLI flag, not a CSS variable
             stdin: "piped",
             stdout: "inherit",
             stderr: "inherit",
@@ -56,7 +56,7 @@ export async function boardStep(args: string[]): Promise<number> {
         const at = args.indexOf(name)
         return at >= 0 ? args.splice(at, 2)[1] : undefined
     }
-    const inputFile = flag("--input")
+    const inputFile = flag("--input") // theme-ok: a CLI flag, not a CSS variable
     const [id, mode] = args
     if (id === "receive") {
         const data = await readStdin()

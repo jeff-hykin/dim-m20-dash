@@ -33,7 +33,7 @@ export const RUN_ARGS_FILE = "/home/user/.config/m20tool/m20_run_args"
  * M20CtrlMcu takes /dev/ttyS3 in its place (vendor mode starts every one) */
 export const switchUnits = (ctrlmcuReplaced: boolean) =>
     VENDOR_UNITS.filter((u) => ctrlmcuReplaced || u.unit !== "ctrlmcu.service")
-const M20_BLUEPRINT = `${DIMOS_CHECKOUT}/dimos/robot/deeprobotics/m20/blueprints/m20.py`
+const M20_BLUEPRINT = `${DIMOS_CHECKOUT}/dimos/robot/deeprobotics/m20/blueprints/m20.py` // dimos-yaml-check: ignore (a file in the robot's dimos checkout, read by m20tool on the robot, not a gateway call)
 /** GOS's checkout runs M20CtrlMcu (fans, LEDs, lidar power) in ctrlmcu's place, and the run args don't turn it off */
 export async function dimosRunsCtrlmcu(dog: Pick<Dog, "exec" | "readRunArgs">): Promise<boolean> {
     if (runArgs(dog.readRunArgs()).some((arg) => /^M20CtrlMcu=(?!dimos$)/.test(arg))) {

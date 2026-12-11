@@ -407,7 +407,7 @@ if (name && SECTIONS[name]) {
                 },
             ],
         },
-        "/gateways/desktop/info/apps": [],
+        "/gateways/desktop/info/apps": [], // dimos-yaml-check: ignore (a stub route for the theme-test page)
         "POST /gateways/desktop/ui/notifications": { id: "n1" },
     })
     const [{ createRoot }, { App }, { initTheme }, live] = await Promise.all([
@@ -466,10 +466,10 @@ if (name && SECTIONS[name]) {
         el.style.height = "auto"
     }
     root.innerHTML = Object.entries(SECTIONS).map(([id, s]) =>
-        `<section class="tt-section"><h2 class="dim-label" style="box-sizing:border-box;width:100vw;padding:16px;margin:0;white-space:normal;overflow-wrap:anywhere;color:var(--muted-fg)">${s.title} · <code>${id}</code></h2>` +
+        `<section class="tt-section"><h2 class="dim-label" style="box-sizing:border-box;width:100vw;padding:16px;margin:0;white-space:normal;overflow-wrap:anywhere;color:var(--dimos-desktop--primary--fg--muted)">${s.title} · <code>${id}</code></h2>` +
         `<iframe loading="lazy" title="${id}" src="?section=${id}${
             skin ? `&skin=${skin}` : ""
-        }" style="display:block;width:100%;height:900px;border:0;border-top:1px solid var(--border)"></iframe></section>`
+        }" style="display:block;width:100%;height:900px;border:0;border-top:1px solid var(--dimos-desktop--line--normal)"></iframe></section>`
     ).join("")
     markOverviewReady()
 }

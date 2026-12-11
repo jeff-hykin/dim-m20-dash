@@ -5,6 +5,7 @@
 // With the fake boards (Settings → source: fake) nothing here touches zenoh: FakeWorld makes a room, a scan of it from a
 // pose that follows the drive's own Twist, and a camera test card, so the whole page can be tried without a robot.
 import { getZenoh } from "./dim-app/source/zenoh.js"
+import type { ZenohMessage } from "./dim-app/source/zenoh.d.ts"
 
 export const TOPICS = {
     scan: "dimos/slam_body_points/sensor_msgs.PointCloud2",
@@ -161,7 +162,7 @@ export class Live {
 
     #sub(key: string, callback: (decoded: Decoded) => void) {
         const zenoh = this.#zenoh!
-        return zenoh.subscribe(key, { delivery: "latest" }, (message) => {
+        return zenoh.subscribe(key, { delivery: "latest" }, (message: ZenohMessage) => {
             try {
                 const decoded = this.msgs.decodeMessage(message)
                 if (decoded !== undefined) {
@@ -256,7 +257,7 @@ export class Live {
                     mini
                         ? { delivery: "latest", encoding: "dimos_lcm_compressed_image", ...MINI_CAMERA }
                         : { delivery: "latest", encoding: "dimos_lcm_compressed_image", bandwidthPriority: 2 },
-                    (message) => {
+                    (message: ZenohMessage) => {
                         if (!mini) {
                             this.rates.camera.tick()
                         }
@@ -385,7 +386,7 @@ export class FakeWorld {
             gradient.addColorStop(1, `hsl(${hue + 40} 30% 8%)`)
             context.fillStyle = gradient
             context.fillRect(0, 0, 640, 360)
-            context.strokeStyle = "rgba(255,255,255,0.12)"
+            context.strokeStyle = "rgba(255,255,255,0.12)" // theme-ok: the fake world's simulated camera picture (an image)
             const shift = ((this.#pose.x * 40) % 40 + 40) % 40
             for (let i = -1; i < 18; i++) {
                 context.beginPath()
@@ -393,7 +394,7 @@ export class FakeWorld {
                 context.lineTo(i * 40 - shift, 360)
                 context.stroke()
             }
-            context.fillStyle = "rgba(255,255,255,0.8)"
+            context.fillStyle = "rgba(255,255,255,0.8)" // theme-ok: the fake world's simulated camera picture (an image)
             context.font = "20px sans-serif"
             context.fillText(`Simulated ${camera} camera`, 24, 40)
             context.font = "14px monospace"

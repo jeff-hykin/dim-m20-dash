@@ -45,7 +45,7 @@ export async function denoForBoard(): Promise<string> {
 
 /** The latest stable Tailscale tarball for arm64 Linux. */
 export async function tailscaleForBoard(): Promise<string> {
-    const listing = await (await fetch("https://pkgs.tailscale.com/stable/?mode=json")).json()
+    const listing = await (await fetch("https://pkgs.tailscale.com/stable/?mode=json")).json() // dimos-yaml-check: ignore (m20tool on the robot downloads Tailscale; not the app page)
     const name = listing?.Tarballs?.arm64
     if (typeof name !== "string") {
         throw new Error("pkgs.tailscale.com didn't list an arm64 tarball")
