@@ -1,0 +1,112 @@
+[
+    {
+        "file": "frontend/src/live.ts",
+        "match": "hsl(",
+        "reason": "the fake world's simulated camera test card (an image)"
+    },
+    {
+        "file": "frontend/src/live.ts",
+        "match": "rgba(255,255,255",
+        "reason": "the fake world's simulated camera test card (an image)"
+    },
+    {
+        "file": "frontend/src/scene3d.ts",
+        "match": "tokenColor(",
+        "class": "a",
+        "reason": "reads the theme token; the literal is its fallback off Desktop"
+    },
+    {
+        "file": "frontend/src/App.tsx",
+        "match": "getPropertyValue(\"--primary\")",
+        "class": "a",
+        "token": "--primary",
+        "reason": "CPU chart line reads --primary; the literal is its fallback"
+    },
+    {
+        "file": "frontend/src/app.css",
+        "line": 38,
+        "match": "#000",
+        "reason": "letterbox around a live camera frame (the video's black)"
+    },
+    {
+        "file": "frontend/src/app.css",
+        "line": 428,
+        "match": "#000",
+        "reason": "behind a camera canvas (video letterbox)"
+    },
+    {
+        "file": "frontend/src/app.css",
+        "line": 1513,
+        "match": "#000",
+        "reason": "behind a camera video/canvas (letterbox)"
+    },
+    { "file": "frontend/src/app.css", "line": 1937, "match": "#000", "reason": "behind the small camera (letterbox)" },
+    {
+        "file": "frontend/src/app.css",
+        "match": "#b91c1c",
+        "reason": "record red, deliberately the same in every skin (its comment); a candidate for a new record/solid-danger token"
+    },
+    {
+        "file": "frontend/src/app.css",
+        "match": "#dc2626",
+        "reason": "record red hover, deliberately the same in every skin"
+    },
+    {
+        "file": "frontend/src/app.css",
+        "match": "#ef4444",
+        "reason": "record red border, deliberately the same in every skin"
+    },
+    { "file": "frontend/src/app.css", "line": 1197, "match": "#fff", "reason": "text on the fixed record red" },
+    { "file": "frontend/src/app.css", "line": 1216, "match": "#fff", "reason": "record dot on the fixed record red" },
+    {
+        "file": "frontend/src/app.css",
+        "match": "color-mix(in oklch, var(--warn) 88%, black)",
+        "class": "b",
+        "token": "a warn solid-hover token (the new solid group)",
+        "reason": "amber confirm button hover"
+    },
+    {
+        "file": "frontend/src/app.css",
+        "match": "#000 50%",
+        "class": "b",
+        "token": "overlay (new group) / --shadow-md",
+        "reason": "small camera's shadow over the main view"
+    },
+    {
+        "file": "frontend/src/app.css",
+        "line": 1956,
+        "match": "#fff",
+        "class": "b",
+        "token": "overlay fg (new group)",
+        "reason": "label over the small camera's picture"
+    },
+    {
+        "file": "frontend/src/app.css",
+        "match": "0 1px 3px #000",
+        "class": "b",
+        "token": "overlay (new group)",
+        "reason": "label shadow over a picture"
+    },
+    {
+        "file": "frontend/src/app.css",
+        "line": 1970,
+        "match": "#fff",
+        "class": "b",
+        "token": "overlay fg (new group)",
+        "reason": "hide button over the small camera"
+    },
+    {
+        "file": "frontend/src/app.css",
+        "match": "#000 55%",
+        "class": "b",
+        "token": "overlay (new group)",
+        "reason": "hide button backing over the small camera"
+    },
+    {
+        "file": "icon.svg",
+        "match": "",
+        "class": "b",
+        "token": "icon.* (the new format's app-icon vars: light/dark, primary, secondary)",
+        "reason": "app icon"
+    }
+]

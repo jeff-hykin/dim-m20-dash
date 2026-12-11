@@ -5,6 +5,7 @@ import { defineConfig } from "vite"
 export default defineConfig({
     base: "./",
     plugins: [react()],
-    build: { chunkSizeWarningLimit: 1500 }, // three.js
+    // theme-test.html: every themed component with fixed sample data, for theme screenshots
+    build: { chunkSizeWarningLimit: 1500, rollupOptions: { input: { main: "index.html", themeTest: "theme-test.html" } } }, // three.js
     server: { proxy: { "/api": { target: "http://127.0.0.1:8787", ws: true } } },
 })
