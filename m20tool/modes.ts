@@ -176,6 +176,13 @@ export function plan(mode: Mode, states: UnitState[]): Step[] {
             steps.push({ board: s.board, root: true, command: commands.join(" && "), note: `${s.unit}: ${s.what}` })
         }
     } else {
+        steps.push({
+            board: "GOS",
+            root: true,
+            command:
+                `if [ -n "$(systemctl list-unit-files --no-legend m20-run.service)" ]; then systemctl disable -q --now m20-run.service; fi`,
+            note: "m20-run.service off (it would start m20 again beside rl_deploy); m20tool boot_mode rust turns it on",
+        })
         for (const s of [...here].reverse()) {
             const commands = s.mask ? [`systemctl unmask -q ${s.unit}`] : []
             if (vendorWants(s) === "enabled") {

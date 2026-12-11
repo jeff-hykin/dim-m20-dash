@@ -34,7 +34,7 @@ import { type Board, run, sshArgs, sshPortOpen } from "./remote.ts"
 import { compiled } from "./install.ts"
 import { exec as localExec } from "./board.ts"
 import { boardExec, describeStates, type Mode, query, type RobotState, switchMode, thisBoard } from "./modes.ts"
-import { type BootMode, bootMode, desktopExec, type Dog, launchM20, RUN_ARGS_FILE } from "./boot_mode.ts"
+import { type BootMode, bootMode, type Dog, launchM20, M20_RUN, m20Run, RUN_ARGS_FILE } from "./boot_mode.ts"
 
 const HOME = Deno.env.get("HOME") ?? "."
 const onBoard = () => Deno.networkInterfaces().some((i) => i.address.startsWith("10.21.31."))
@@ -300,6 +300,14 @@ async function robot(): Promise<RobotState> {
 }
 
 /** this board's way to run commands on every board (null: not on the dog) */
+function readRunArgs(): string | null {
+    try {
+        return Deno.readTextFileSync(RUN_ARGS_FILE)
+    } catch {
+        return null
+    }
+}
+
 function dogHere(): Dog | null {
     const here = thisBoard(Deno.networkInterfaces().map((i) => i.address))
     if (!here) {
@@ -312,14 +320,7 @@ function dogHere(): Dog | null {
             run({ name: "GOS", target, sharedAddress: true }, command, { stdinText: stdin, timeoutSeconds: 120 }),
         (command, stdin) => localExec(["sh", "-c", command], stdin),
     )
-    const readRunArgs = () => {
-        try {
-            return Deno.readTextFileSync(RUN_ARGS_FILE)
-        } catch {
-            return null
-        }
-    }
-    return { exec, robot, desktopExec, sleep: (s: number) => new Promise((r) => setTimeout(r, s * 1000)), readRunArgs }
+    return { exec, robot, sleep: (s: number) => new Promise((r) => setTimeout(r, s * 1000)), readRunArgs }
 }
 
 /** The vendor units' switch, run on the boards (a laptop runs it on GOS over ssh). */
@@ -407,9 +408,9 @@ cli.command(
     "launch_m20",
     new Command()
         .description(
-            `On GOS: launch the m20 blueprint through DimOS Desktop (shown there, with Stop / Restart) once the three Hosts are up, with rust mode's args plus ${RUN_ARGS_FILE}'s; nothing if a run is up. m20-autostart.service runs it at boot`,
+            `On GOS: (re)start ${M20_RUN}, the m20 run with rust mode's args plus ${RUN_ARGS_FILE}'s (minus what the checkout lacks), and wait until it runs; fails with the run's last lines. A run the service didn't start is left alone`,
         )
-        .option("--wait <seconds:number>", "Keep trying this long (Hosts or Desktop still starting)", { default: 0 })
+        .option("--wait <seconds:number>", "Wait this long for every fragment to be placed", { default: 300 })
         .action(async (options: { wait: number }) => {
             const dog = dogHere()
             if (!dog) {
@@ -417,6 +418,16 @@ cli.command(
                 return
             }
             exitCode = await launchM20(dog, options.wait, console.log)
+        }),
+)
+cli.command(
+    "m20_run",
+    new Command()
+        .description(
+            `What ${M20_RUN} runs on GOS: waits while another dimos run is up, then \`dimos run m20\` in the foreground with launch_m20's args`,
+        )
+        .action(async () => {
+            exitCode = await m20Run(readRunArgs, console.log)
         }),
 )
 

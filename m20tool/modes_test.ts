@@ -65,6 +65,10 @@ function fakeExec(fake: Fake): Exec {
             return ok()
         }
         assert(root, `systemctl changes need root: ${command}`)
+        if (command.includes("m20-run.service")) {
+            // vendor mode's first step: m20-run.service off, where GOS has it
+            return ok()
+        }
         for (const part of command.split(" && ")) {
             const [tool, verb, ...rest] = part.split(" ")
             const name = rest.filter((w) => w !== "-q")[0]

@@ -37,7 +37,7 @@ import {
 } from "./dimos_host.ts"
 import { MASK } from "./scripts.ts"
 import { policies, POLICIES_ZIP, POLICY_DIR } from "./policies.ts"
-import { RUN_ARGS_FILE } from "./boot_mode.ts"
+import { AUTOSTART_UNIT, M20_RUN, M20_RUN_UNIT, M20_RUN_UNIT_TEXT, RUN_ARGS_FILE } from "./boot_mode.ts"
 
 export type BoardName = "GOS" | "AOS"
 
@@ -2060,7 +2060,13 @@ const gosDimosRun: BoardStep = {
         const aos = await sshTo(AOS_IP, "pgrep -x m20_controller_")
         return {
             todos: [
-                ...(/Run ID/.test(status) ? ["dimos status shows a run"] : []),
+                ...(/Run ID/.test(status)
+                    ? [
+                        (await active(M20_RUN))
+                            ? `${M20_RUN} keeps m20 up (sudo systemctl stop ${M20_RUN}; start it again after)`
+                            : "dimos status shows a run",
+                    ]
+                    : []),
                 ...((await exec(["pgrep", "-x", "m20_controller_"])).code === 0
                     ? ["m20_controller_module runs on GOS"]
                     : []),
@@ -2467,6 +2473,42 @@ const gosRunArgs: BoardStep = {
     },
 }
 
+const autostartEnabled = () => enabled("m20-autostart.service")
+const gosM20Run: BoardStep = {
+    id: "gos/m20-run",
+    board: "GOS",
+    title:
+        `GOS: ${M20_RUN}, which keeps the m20 run up (m20tool m20_run; the dock charges only while it runs), in the old m20-autostart.service's place if the dog boots rust; m20tool boot_mode turns it on or off, nothing started here`,
+    root: true,
+    check: async () => ({
+        todos: [
+            ...(sameFile(M20_RUN_UNIT, M20_RUN_UNIT_TEXT) ? [] : [`${M20_RUN_UNIT} missing or different`]),
+            ...((await autostartEnabled())
+                ? ["m20-autostart.service (the old one-shot launch) boots in its place"]
+                : []),
+        ],
+        data: { live: await liveAnswers({ replaceAutostart: autostartEnabled }) },
+    }),
+    actions: (p) => [
+        { kind: "put", path: M20_RUN_UNIT, content: M20_RUN_UNIT_TEXT, mode: 0o644 },
+        daemonReload(),
+        onlyIf(p, "replaceAutostart", autostartEnabled, "the dog doesn't boot m20-autostart.service", [
+            sys("systemctl", "disable", "m20-autostart.service"),
+            removeAll(AUTOSTART_UNIT),
+            sys("systemctl", "daemon-reload"),
+            sys("systemctl", "enable", M20_RUN),
+        ]),
+    ],
+    revert: {
+        check: () => Promise.resolve(exists(M20_RUN_UNIT) ? [`${M20_RUN_UNIT} is there`] : []),
+        actions: () => [
+            sysMaybe("systemctl", "disable", "--now", M20_RUN),
+            unput(M20_RUN_UNIT),
+            daemonReload(),
+        ],
+    },
+}
+
 /** dimos's old chrony clock sync out of chrony.conf (chrony.ts); chrony restarted only if it runs and that changed */
 function chrony(board: BoardName): BoardStep {
     const text = () => readText(CHRONY_CONF) ?? ""
@@ -2599,6 +2641,7 @@ export const STEPS: BoardStep[] = [
     dimosHost("AOS"),
     aosWalkingPolicies,
     gosRunArgs,
+    gosM20Run,
     gosNetworkingManager,
     wifi,
     usbWifi,

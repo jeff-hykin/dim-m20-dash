@@ -15,25 +15,25 @@ direct cable.
 
 ## Commands
 
-| Command                                              | What                                                                                                                                                                                                     |
-| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `m20tool help`                                       | boards, addresses, passwords (and their overrides), ways in, AP mode vs Wi-Fi                                                                                                                            |
-| `m20tool setup [--dry-run] [--skip <id>]`            | set a dog up from a laptop (below); asks for the Wi-Fi to join first                                                                                                                                     |
-| `m20tool install-on-dog [--dry-run]`                 | install this m20tool and the docs on GOS and AOS, and Desktop's networking override on GOS (below)                                                                                                       |
-| `m20tool setup-step [<id>] [--revert] [--dry-run]`   | one setup step on its own (check first), or undo it; no id lists them (below)                                                                                                                            |
-| `m20tool status`                                     | motion state, gait, usage mode, charge, battery, errors (read-only)                                                                                                                                      |
-| `m20tool battery`                                    | both battery packs and the charge state (read-only)                                                                                                                                                      |
-| `m20tool stand`                                      | ready for dimos: Stand, RL Control, navigation mode, agile stairs gait                                                                                                                                   |
-| `m20tool direct`                                     | ready for axis driving: Stand, RL Control, regular mode, Basic gait                                                                                                                                      |
-| `m20tool lie_down`                                   | zero velocity, then Sit                                                                                                                                                                                  |
-| `m20tool dock`                                       | start autonomous charging (standing ~2 m in front of the dock, facing both reflectors); returns once the robot took it, a background copy watches it (log `~/m20_dock.log`; `--foreground` watches here) |
-| `m20tool undock`                                     | leave the dock, then stand                                                                                                                                                                               |
-| `m20tool stop`                                       | zero velocity (regular mode only; in navigation mode use `lie_down`)                                                                                                                                     |
-| `m20tool mode`                                       | vendor mode, rust mode or mixed: each vendor DrDDS unit on GOS, AOS and NOS, enabled/masked, running (read-only)                                                                                         |
-| `m20tool rust_mode [--dry-run]`                      | every vendor DrDDS service disabled, masked and stopped, at boot too: only dimos runs (below)                                                                                                            |
-| `m20tool vendor_mode [--dry-run]`                    | the vendor services back as they were (unmask, enable, start)                                                                                                                                            |
-| `m20tool boot_mode rust\|vendor [--now] [--dry-run]` | which stack the dog boots into (below); nothing started or stopped unless `--now`, which also switches the running dog (rust only while it lies, sits or is docked)                                      |
-| `m20tool launch_m20 [--wait <s>]`                    | on GOS: `dimos run m20` with rust mode's args + `~/.config/m20tool/m20_run_args`, launched through DimOS Desktop once the three Hosts are up; nothing if a run is up                                     |
+| Command                                              | What                                                                                                                                                                                                                                    |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `m20tool help`                                       | boards, addresses, passwords (and their overrides), ways in, AP mode vs Wi-Fi                                                                                                                                                           |
+| `m20tool setup [--dry-run] [--skip <id>]`            | set a dog up from a laptop (below); asks for the Wi-Fi to join first                                                                                                                                                                    |
+| `m20tool install-on-dog [--dry-run]`                 | install this m20tool and the docs on GOS and AOS, and Desktop's networking override on GOS (below)                                                                                                                                      |
+| `m20tool setup-step [<id>] [--revert] [--dry-run]`   | one setup step on its own (check first), or undo it; no id lists them (below)                                                                                                                                                           |
+| `m20tool status`                                     | motion state, gait, usage mode, charge, battery, errors (read-only)                                                                                                                                                                     |
+| `m20tool battery`                                    | both battery packs and the charge state (read-only)                                                                                                                                                                                     |
+| `m20tool stand`                                      | ready for dimos: Stand, RL Control, navigation mode, agile stairs gait                                                                                                                                                                  |
+| `m20tool direct`                                     | ready for axis driving: Stand, RL Control, regular mode, Basic gait                                                                                                                                                                     |
+| `m20tool lie_down`                                   | zero velocity, then Sit                                                                                                                                                                                                                 |
+| `m20tool dock`                                       | start autonomous charging (standing ~2 m in front of the dock, facing both reflectors); returns once the robot took it, a background copy watches it (log `~/m20_dock.log`; `--foreground` watches here)                                |
+| `m20tool undock`                                     | leave the dock, then stand                                                                                                                                                                                                              |
+| `m20tool stop`                                       | zero velocity (regular mode only; in navigation mode use `lie_down`)                                                                                                                                                                    |
+| `m20tool mode`                                       | vendor mode, rust mode or mixed: each vendor DrDDS unit on GOS, AOS and NOS, enabled/masked, running (read-only)                                                                                                                        |
+| `m20tool rust_mode [--dry-run]`                      | every vendor DrDDS service disabled, masked and stopped, at boot too: only dimos runs (below)                                                                                                                                           |
+| `m20tool vendor_mode [--dry-run]`                    | the vendor services back as they were (unmask, enable, start)                                                                                                                                                                           |
+| `m20tool boot_mode rust\|vendor [--now] [--dry-run]` | which stack the dog boots into (below); nothing started or stopped unless `--now`, which also switches the running dog (rust only while it lies, sits or is docked)                                                                     |
+| `m20tool launch_m20 [--wait <s>]`                    | on GOS: restart `m20-run.service` (the m20 run with rust mode's args + `~/.config/m20tool/m20_run_args`, minus what the checkout lacks) and wait until it runs; fails with its last lines. A run the service didn't start is left alone |
 
 Every command also takes these, for a dog whose passwords were changed (the defaults are every M20's):
 
@@ -184,6 +184,7 @@ the stage removes any left in the staged copy, where they'd go stale.
 | `gos/dimos-host-sync`              | first GOS's own ssh key (made if missing) onto AOS and NOS, then the staged copy, `~/.local/bin/uv` and uv's Pythons rsynced to AOS and NOS (`--delete`; `logs/`, `.env` and the native build outputs kept)                                                                                                                                                                                                                                                                                                                                                                                                                                                   | none                            |
 | `gos/dimos-host`, `aos/dimos-host` | `dimos-host.service` (GOS's runs from the checkout, AOS's from the staged copy), enabled; restarted only when its unit changed, it isn't running, or it started before the staged revision                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | disabled, stopped, unit removed |
 | `gos/m20-run-args`                 | `~/.config/m20tool/m20_run_args` on GOS when missing (yours: extra `dimos run m20` args, e.g. the premap), and the old rust_on / vendor_on scripts moved aside (.bak)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |                                 |
+| `gos/m20-run`                      | `m20-run.service` on GOS (the unit file; enabled in place of the old `m20-autostart.service` if the dog boots that); `boot_mode` turns it on or off, nothing started here                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |                                 |
 | `nos/dimos-host`                   | NOS (plain sh, no m20tool): `dimos-host.service` on :7448 beside the drdds bridge (vendor mode) and `dimos-host-router.service`, the robot's :7447 router (rust mode); the two conflict, and the one that fits whether the bridge runs now is enabled, the other disabled                                                                                                                                                                                                                                                                                                                                                                                     | both disabled, stopped, removed |
 
 Every Host unit has `LimitMEMLOCK=infinity` (zenoh's shared memory mlocks its segments and silently drops samples past
@@ -227,19 +228,28 @@ dimos checkout runs `M20CtrlMcu` on AOS's /dev/ttyS3 and the run args don't pick
 rte_checker / serial-logger disabled (not masked, so `boot_mode vendor --now` can still start them), NOS's
 `dimos-host-router` enabled in `dimos-host`'s place, AOS's start.service (PTP, Wi-Fi, eth2, log cleanup) through a
 drop-in that leaves out the vendor RTSP camera server (it holds /dev/video0 and /dev/video2), and GOS's
-`m20-autostart.service`, which runs `m20tool launch_m20 --wait 900` at boot: once GOS, AOS and NOS's Hosts answer on the
-checkout's commit it launches
-`dimos run m20 --m20controller.policy-dir=... --zenoh-connect tcp/127.0.0.1:7447 <m20_run_args>`
-through DimOS Desktop's `POST /gateways/dimos/active/exec`, so the app shows the run with its Stop / Restart. The run is
-what charges the dog (the controller enables charging only while m20 runs). The first switch tars `/etc/systemd/system`
-to `/etc/systemd/system.before-boot-mode.tar.gz` on each board. `boot_mode vendor` undoes all of it.
+`m20-run.service` enabled (in the old one-shot `m20-autostart.service`'s place). The run is what charges the dog (the
+controller enables charging only while m20 runs). The first switch tars `/etc/systemd/system` to
+`/etc/systemd/system.before-boot-mode.tar.gz` on each board. `boot_mode vendor` undoes all of it.
+
+`m20-run.service` owns the m20 run, so it's up whenever the dog is in rust mode: it runs `m20tool m20_run` in the
+foreground, which waits while any other dimos run is up (one from Desktop or a shell: the service steps aside, so two
+runs never share the hardware), checks that GOS, AOS and NOS's Hosts answer on the checkout's commit, drops the run args
+this checkout doesn't have (a `--choice` that `dimos run m20 --help` rejects, then options of modules its help doesn't
+list; each one is logged), and runs
+`dimos run m20 --m20controller.policy-dir=... --zenoh-connect tcp/127.0.0.1:7447
+<m20_run_args>` until it ends. Any end
+(a crash, Desktop's Stop, a failed launch whose process stays up after it left dimos's registry, which m20_run stops)
+starts it again 10 s later (`Restart=always`). To change its args, edit `m20_run_args` and `m20tool launch_m20`; to stop
+m20 for real, `sudo systemctl stop m20-run.service` (setup's dimos Host steps ask for that). `journalctl -u m20-run -f`
+is the run's log.
 
 `--now` also switches the running dog. rust refuses while a dimos run is up, while basic_server doesn't report the dog
 lying, sitting or docked (stopping rl_deploy drops a standing dog), when the checkout isn't what was staged for the
 boards, or without AOS's policies; then it stops the units in order (what moves the legs first, the bridge, then the
-drivers), swaps NOS's Host to the router, restarts AOS's and GOS's Hosts and launches m20 as above. vendor stops the
-dimos run, waits for the controller to let go of the motor bus, and starts the units in reverse order. From a laptop
-both run on GOS over ssh.
+drivers), swaps NOS's Host to the router, restarts AOS's and GOS's Hosts and starts `m20-run.service`. vendor stops
+`m20-run.service` and any dimos run, waits for the controller to let go of the motor bus, and starts the units in
+reverse order. From a laptop both run on GOS over ssh.
 
 `m20tool rust_mode` / `vendor_mode` (above) switch the vendor DrDDS services themselves; its unit list is the one
 dimos's rust-mode test (`onboard/rust_mode_test/rust_mode_test.sh`) stopped, plus ctrlmcu (the test left it alone only
