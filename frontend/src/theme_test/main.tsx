@@ -2,7 +2,16 @@
 // skin. ?section=<name> shows one full-window section; without it every section is stacked (each in its own frame).
 // the stand-ins (clock, network) are installed before any app module runs: the app's modules are imported below,
 // dynamically, after stubs.ts has run
-import { clickAll, coarsePointer, NOW, paintCamera, resetStorage, setRoutes } from "./stubs.ts"
+import {
+    clickAll,
+    coarsePointer,
+    markOverviewReady,
+    markReady,
+    NOW,
+    paintCamera,
+    resetStorage,
+    setRoutes,
+} from "./stubs.ts"
 import "../dim-app/source/theme.css"
 import "../app.css"
 import type { AppState, Board, Robot, Settings } from "../api.ts"
@@ -433,7 +442,12 @@ if (name && SECTIONS[name]) {
     createRoot(document.getElementById("root")!).render(<App />)
     void (async () => {
         await clickAll(section.clicks ?? [])
-        document.documentElement.dataset.themeTestReady = "1"
+        // drawn: the main camera's first frame or the 3D view's scan (with a backend), then the 3D views' next paint
+        await markReady(() =>
+            !!section.failState ||
+            !!document.querySelector(".main-view.camera.live") ||
+            (!!document.querySelector(".main-view.map") && /k pts/.test(document.body.innerText))
+        )
     })()
 } else {
     // every section, each in its own frame (the App fills its window)
@@ -449,4 +463,5 @@ if (name && SECTIONS[name]) {
             skin ? `&skin=${skin}` : ""
         }" style="display:block;width:100%;height:900px;border:0;border-top:1px solid var(--border)"></iframe></section>`
     ).join("")
+    markOverviewReady()
 }
