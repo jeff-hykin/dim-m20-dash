@@ -200,6 +200,9 @@ type Section = {
     failState?: boolean
 }
 
+/** on a phone the left panels are a drawer: opened first by the sections about them */
+const DRAWER = matchMedia("(max-width: 820px)").matches ? [".panels-btn"] : []
+
 /** every left panel open (the app folds Streams and Settings by default) */
 const OPEN = { "m20.collapsed": { c: [] } }
 
@@ -214,11 +217,13 @@ export const SECTIONS: Record<string, Section> = {
         title: "Left panels below Robot and Boards: Blueprint, Speed, Streams, Settings",
         state: STATE,
         storage: { "m20.collapsed": { c: ["Robot", "Boards"] } },
+        clicks: DRAWER,
     },
     settings: {
         title: "The Settings panel (every other left panel folded)",
         state: STATE,
         storage: { "m20.collapsed": { c: ["Robot", "Boards", "Blueprint", "Speed", "Streams"] } },
+        clicks: DRAWER,
     },
     "panels-open": { title: "Panels drawer (phone)", state: STATE, storage: OPEN, clicks: [".panels-btn"] },
     "record-options": { title: "Record options", state: STATE, storage: OPEN, clicks: ['[data-ui="record.options"]'] },
@@ -269,6 +274,7 @@ export const SECTIONS: Record<string, Section> = {
             },
         },
         storage: OPEN,
+        clicks: DRAWER,
     },
     overheat: {
         title: "Overheat warning",
@@ -288,6 +294,7 @@ export const SECTIONS: Record<string, Section> = {
             },
         },
         storage: OPEN,
+        clicks: DRAWER,
     },
     estop: {
         title: "Hard e-stop, robot link down, a board unreachable",
@@ -311,6 +318,7 @@ export const SECTIONS: Record<string, Section> = {
             robot: { ...ROBOT, basic: { ...ROBOT.basic!, hardEstop: true, motion: 2, motionName: "E-stop" } },
         },
         storage: OPEN,
+        clicks: DRAWER,
     },
     touch: { title: "Touch: thumb sticks", state: STATE, coarse: true },
     "no-backend": { title: "Backend not answering", state: STATE, failState: true },
