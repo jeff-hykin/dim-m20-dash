@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="5.5 5.5 53 53" width="64" height="64" role="img" aria-label="M20 Ctrl">
-  <!-- dimOS app icon set v6: Deep Robotics M20 (wheel-legged quadruped) with a CPU pulse line; the neon from the theme (--dimos-desktop--icon--primary, --dimos-desktop--icon--secondary, fainter glow when --dimos-desktop--mode--dark is 0), today's colors as the fallbacks -->
+  <!-- dimOS app icon set v6: Deep Robotics M20 (wheel-legged quadruped) with a CPU pulse line; the neon from the theme (icon primary, icon secondary, fainter glow when mode dark is 0), today's colors as the fallbacks -->
   <defs>
     <filter id="bloom" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="2"/></filter>
     <linearGradient id="a" gradientUnits="userSpaceOnUse" x1="0" y1="14" x2="0" y2="50"><stop offset="0" stop-color="#a6f0ff" style="stop-color: var(--dimos-desktop--icon--secondary, #a6f0ff)"/><stop offset="1" stop-color="#2d8cff" style="stop-color: color-mix(in oklab, var(--dimos-desktop--icon--primary, #2d8cff) calc(60% + 40% * var(--dimos-desktop--mode--dark, 1)), #000)"/></linearGradient>
