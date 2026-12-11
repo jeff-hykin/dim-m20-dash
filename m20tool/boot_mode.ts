@@ -158,6 +158,8 @@ const runUp = async (dog: Dog) =>
 
 /** the line dimos run prints once every fragment is placed */
 export const RUNNING_LINE = "Running; Ctrl-C stops every fragment"
+/** m20_run_watch.py's exit code once a Host or fragment of the run is gone */
+const WATCH_LOST = 3
 /** what m20_run prints while another run is up */
 export const STEPPING_ASIDE = "m20_run: another dimos run is up, stepping aside"
 
@@ -374,8 +376,15 @@ export async function m20Run(readRunArgs: () => string | null, out: (line: strin
         return 0
     }
     out(`m20_run: dimos run m20 ${checked.args.join(" ")}`)
-    const child = new Deno.Command(DIMOS, { args: ["run", "m20", ...checked.args], cwd: DIMOS_CHECKOUT, stdin: "null" })
-        .spawn()
+    const child = new Deno.Command(DIMOS, {
+        args: ["run", "m20", ...checked.args],
+        cwd: DIMOS_CHECKOUT,
+        stdin: "null",
+        stdout: "piped",
+    }).spawn()
+    let ended = false
+    let lostFragment = false
+    let watcher: Deno.ChildProcess | null = null
     const stop = (signal: Deno.Signal = "SIGTERM") => {
         try {
             child.kill(signal)
@@ -383,9 +392,65 @@ export async function m20Run(readRunArgs: () => string | null, out: (line: strin
             // already gone
         }
     }
+    const stopForGood = async (why: string) => {
+        out(`m20_run: ${why}: stopping the run`)
+        stop()
+        await sleep(30)
+        if (!ended) {
+            stop("SIGKILL")
+        }
+    }
     Deno.addSignalListener("SIGTERM", () => stop())
     Deno.addSignalListener("SIGINT", () => stop())
-    let ended = false // a failed launch can leave dimos run's process up after it left the registry: stop it so a fresh one starts
+    // once every fragment is placed: watch the Hosts that hold them (m20_run_watch.py), so a Host that reboots or
+    // restarts ends this run and systemd starts a whole one again
+    const watch = async () => {
+        // dimos run saves its registry entry just after it prints the line
+        let run = liveRuns().find((r) => r.pid === child.pid)
+        for (let i = 0; !run && !ended && i < 30; i++) {
+            await sleep(1)
+            run = liveRuns().find((r) => r.pid === child.pid)
+        }
+        if (ended) {
+            return
+        }
+        if (!run) {
+            out("m20_run: the run isn't in dimos's registry: not watching its Hosts")
+            return
+        }
+        watcher = new Deno.Command(`${DIMOS_CHECKOUT}/.venv/bin/python`, {
+            args: [
+                "-c",
+                Deno.readTextFileSync(new URL("./board_files/gos/m20_run_watch.py", import.meta.url)),
+                run.id,
+                GOS_LOCAL_ROUTER,
+            ],
+            cwd: DIMOS_CHECKOUT,
+            stdin: "null",
+        }).spawn()
+        const status = await watcher.status
+        if (ended) {
+            return
+        }
+        if (status.code === WATCH_LOST) {
+            lostFragment = true
+            await stopForGood("a fragment of the run is gone")
+        } else {
+            out(`m20_run: the Host watch ended (exit ${status.code}): the run goes on unwatched`)
+        }
+    }
+    const forward = (async () => {
+        const encoder = new TextEncoder()
+        let rest = ""
+        for await (const chunk of child.stdout.pipeThrough(new TextDecoderStream())) {
+            await Deno.stdout.write(encoder.encode(chunk))
+            const lines = (rest + chunk).split("\n")
+            rest = lines.pop()!
+            if (!watcher && lines.some((line) => line.includes(RUNNING_LINE))) {
+                watch()
+            }
+        }
+    })() // a failed launch can leave dimos run's process up after it left the registry: stop it so a fresh one starts
     ;(async () => {
         let listed = false
         while (!ended) {
@@ -394,20 +459,21 @@ export async function m20Run(readRunArgs: () => string | null, out: (line: strin
             if (now) {
                 listed = true
             } else if (listed && !ended) {
-                out("m20_run: the run left dimos's registry but its process stays up (a failed launch): stopping it")
-                stop()
-                await sleep(30)
-                if (!ended) {
-                    stop("SIGKILL")
-                }
+                await stopForGood("the run left dimos's registry but its process stays up (a failed launch)")
                 return
             }
         }
     })()
     const status = await child.status
     ended = true
+    await forward.catch(() => {})
+    try {
+        ;(watcher as Deno.ChildProcess | null)?.kill("SIGTERM")
+    } catch {
+        // already gone
+    }
     out(`m20_run: dimos run ended (exit ${status.code}${status.signal ? `, ${status.signal}` : ""})`)
-    return status.success ? 0 : 1
+    return status.success && !lostFragment ? 0 : 1
 }
 
 /** GOS's checkout revision as dimos's code_revision spells it: the commit, plus a digest of the uncommitted diff */

@@ -238,7 +238,10 @@ runs never share the hardware), checks that GOS, AOS and NOS's Hosts answer on t
 this checkout doesn't have (a `--choice` that `dimos run m20 --help` rejects, then options of modules its help doesn't
 list; each one is logged), and runs
 `dimos run m20 --m20controller.policy-dir=... --zenoh-connect tcp/127.0.0.1:7447
-<m20_run_args>` until it ends. Any end
+<m20_run_args>` until it ends. Once every fragment is placed it watches the Hosts that hold one
+(`board_files/gos/m20_run_watch.py`, on the checkout's Python): a Host whose liveliness token drops (a reboot, a
+`dimos-host` restart) or that says its fragment stopped ends the run, so a board coming back gets a whole new run, not a
+run missing its fragment. Any end
 (a crash, Desktop's Stop, a failed launch whose process stays up after it left dimos's registry, which m20_run stops)
 starts it again 10 s later (`Restart=always`). To change its args, edit `m20_run_args` and `m20tool launch_m20`; to stop
 m20 for real, `sudo systemctl stop m20-run.service` (setup's dimos Host steps ask for that). `journalctl -u m20-run -f`
