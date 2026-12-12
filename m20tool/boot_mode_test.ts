@@ -9,6 +9,7 @@ import {
     checkedRunArgs,
     type Dog,
     launchM20,
+    M20_RUN_UNIT_TEXT,
     parseHosts,
     runArgs,
     RUNNING_LINE,
@@ -286,4 +287,8 @@ Deno.test("--now vendor starts ctrlmcu again", async () => {
     const { dog, log } = fakeDog({ up: [], running: true, robot: null })
     assertEquals(await bootMode("vendor", dog, { dryRun: false, now: true }, () => {}), 0)
     assert(log.some((l) => l === "AOS# systemctl start ctrlmcu.service"))
+})
+
+Deno.test("m20-run.service lifts memlock, so dimos keeps zenoh shared memory on for the run's root", () => {
+    assertStringIncludes(M20_RUN_UNIT_TEXT, "\nLimitMEMLOCK=infinity\n")
 })

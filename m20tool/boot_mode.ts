@@ -70,6 +70,10 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=${BOARD_BIN} m20_run
 Restart=always
 RestartSec=10
+# zenoh shared memory locks every same-host peer's segments: under systemd's 64 KiB default the run's root silently
+# dropped every big message from the router (list_streams replies) and leaked a mapping each time until it could not
+# start a thread; dimos turns shared memory off under any finite limit, this keeps it on (as dimos-host.service has it)
+LimitMEMLOCK=infinity
 # SIGTERM to m20tool only (it hands it to dimos run, which stops every fragment); the rest after TimeoutStopSec
 KillMode=mixed
 TimeoutStopSec=60
