@@ -1,21 +1,25 @@
 // network-safety, the compiled tool against the script, on scripted trouble: fake nmcli / iw / tailscale / ap_start
 // play each scenario, and both must make the same decisions (the same state transitions; in --dry-run the same
-// "WOULD run" changes). Prints a comparison table. Needs the compiled tool for this computer in m20tool/dist
-// (`deno task m20tool-build`); without it, only the script runs (and the test says so).
+// "WOULD run" changes). Prints a comparison table. Each run is on the tool's step clock (NETWORK_SAFETY_STEP_CLOCK:
+// simulated seconds that only move while nothing runs), so a busy machine can't change a decision. The compiled tool
+// is built here from the current script, the way build.ts builds it.
 import { assert, assertEquals } from "@std/assert"
 
 const here = new URL(".", import.meta.url).pathname
 const SCRIPT = `${here}board_files/aos/network_safety_main.js`
-const COMPILED = `${here}dist/m20-network-safety-${Deno.build.arch}-${
-    Deno.build.os === "darwin" ? "apple-darwin" : "unknown-linux-gnu"
-}`
-const hasCompiled = (() => {
-    try {
-        return Deno.statSync(COMPILED).isFile
-    } catch {
-        return false
-    }
-})()
+
+/** `deno compile` the script for this computer into a temp folder, as m20tool/build.ts does for the board */
+async function compileTool(): Promise<{ path: string; dir: string }> {
+    const dir = Deno.makeTempDirSync({ prefix: "m20ns-bin-" })
+    const path = `${dir}/m20-network-safety`
+    const out = await new Deno.Command(Deno.execPath(), {
+        args: ["compile", "-A", "--no-config", "--no-check", "--no-code-cache", "--output", path, SCRIPT],
+        stdout: "piped",
+        stderr: "piped",
+    }).output()
+    assert(out.success, `deno compile failed: ${new TextDecoder().decode(out.stderr)}`)
+    return { path, dir }
+}
 
 // state in $NS_STATE: conn (current connection, empty = none), shows (device show calls)
 const NMCLI = `#!/bin/bash
@@ -232,12 +236,13 @@ async function play(command: string[], scenario: Scenario) {
                 NS_STATE: `${dir}/state`,
                 NETWORK_SAFETY_DIR: dir,
                 NETWORK_SAFETY_TEST: "1",
+                // it exits once this many simulated seconds have passed
+                NETWORK_SAFETY_STEP_CLOCK: String(scenario.seconds),
                 ...scenario.env,
             },
             stdout: "piped",
             stderr: "piped",
         }).spawn()
-        setTimeout(() => child.kill("SIGKILL"), scenario.seconds * 1000)
         const out = await child.output()
         const text = new TextDecoder().decode(out.stdout) + new TextDecoder().decode(out.stderr)
         const lines = text.split("\n")
@@ -256,34 +261,22 @@ async function play(command: string[], scenario: Scenario) {
     }
 }
 
-/** the shared prefix of two decision lists (runs are timed, so one may get a step further in the same seconds) */
-function samePrefix(a: string[], b: string[]) {
-    const n = Math.min(a.length, b.length)
-    return { n, same: JSON.stringify(a.slice(0, n)) === JSON.stringify(b.slice(0, n)) }
-}
-
-Deno.test({
-    name: `network-safety scenarios: ${
-        hasCompiled ? "the compiled tool decides like the script" : "the script (no compiled tool built here)"
-    }, real and --dry-run`,
-    fn: async () => {
+Deno.test("network-safety scenarios: the compiled tool decides like the script, real and --dry-run", async () => {
+    const tool = await compileTool()
+    try {
         const script = (extra: string[]) => [Deno.execPath(), "run", "-A", SCRIPT, "run", ...extra]
-        const compiled = (extra: string[]) => [COMPILED, "run", ...extra]
-        // one scenario at a time (its four runs together): a busy machine slows the compiled start-up
+        const compiled = (extra: string[]) => [tool.path, "run", ...extra]
         const rows = []
         for (const scenario of SCENARIOS) {
-            rows.push(
-                await (async () => {
-                    const [sReal, sDry, cReal, cDry] = await Promise.all([
-                        play(script([]), scenario),
-                        play(script(["--dry-run"]), scenario),
-                        hasCompiled ? play(compiled([]), scenario) : null,
-                        hasCompiled ? play(compiled(["--dry-run"]), scenario) : null,
-                    ])
-                    return { scenario, sReal, sDry, cReal, cDry }
-                })(),
-            )
+            const [sReal, sDry, cReal, cDry] = await Promise.all([
+                play(script([]), scenario),
+                play(script(["--dry-run"]), scenario),
+                play(compiled([]), scenario),
+                play(compiled(["--dry-run"]), scenario),
+            ])
+            rows.push({ scenario, sReal, sDry, cReal, cDry })
         }
+        const same = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b)
         const table = [
             "| scenario | script (real) states | compiled (real) | script --dry-run WOULD | compiled --dry-run |",
             "|---|---|---|---|---|",
@@ -295,32 +288,23 @@ Deno.test({
                 assert(sReal.states.some((state) => state.includes(scenario.reaches!)), sReal.states.join(" | "))
             }
             scenario.expect?.(sReal, sDry)
-            const real = cReal ? samePrefix(sReal.states, cReal.states) : null
-            const dry = cDry ? samePrefix(sDry.states, cDry.states) : null
-            const would = cDry ? samePrefix(sDry.would, cDry.would) : null
             table.push(
                 `| ${scenario.name} | ${sReal.states.join(" → ")} | ${
-                    real ? (real.same ? `same (${real.n})` : "DIFFERENT") : "-"
+                    same(sReal.states, cReal.states) ? `same (${cReal.states.length})` : "DIFFERENT"
                 } | ${[...new Set(sDry.would.map((w) => w.split(" ").slice(0, 3).join(" ")))].join(", ") || "none"} | ${
-                    dry && would
-                        ? (dry.same && would.same ? `same (${dry.n} states, ${would.n} changes)` : "DIFFERENT")
-                        : "-"
+                    same(sDry.states, cDry.states) && same(sDry.would, cDry.would)
+                        ? `same (${cDry.states.length} states, ${cDry.would.length} changes)`
+                        : "DIFFERENT"
                 } |`,
             )
-            if (cReal && cDry) {
-                assert(!cReal.crashed && !cDry.crashed, `${scenario.name}: the compiled tool crashed`)
-                assert(
-                    real!.same && real!.n >= 2,
-                    `${scenario.name} real:\n${sReal.states.join("\n")}\n--\n${cReal.states.join("\n")}`,
-                )
-                assert(
-                    dry!.same,
-                    `${scenario.name} dry-run states:\n${sDry.states.join("\n")}\n--\n${cDry.states.join("\n")}`,
-                )
-                assert(would!.same, `${scenario.name} WOULD:\n${sDry.would.join("\n")}\n--\n${cDry.would.join("\n")}`)
-            }
+            assert(!cReal.crashed && !cDry.crashed, `${scenario.name}: the compiled tool crashed`)
+            assertEquals(cReal.states, sReal.states, `${scenario.name}: real states`)
+            assertEquals(cDry.states, sDry.states, `${scenario.name}: dry-run states`)
+            assertEquals(cDry.would, sDry.would, `${scenario.name}: WOULD`)
         }
         console.log(table.join("\n"))
         assertEquals(rows.length, SCENARIOS.length)
-    },
+    } finally {
+        Deno.removeSync(tool.dir, { recursive: true })
+    }
 })

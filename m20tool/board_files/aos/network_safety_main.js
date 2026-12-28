@@ -99,19 +99,80 @@ const restartTimeout = (config) => config.joinTimeoutSeconds * 4
 
 /** run --dry-run: decide on the real state, change nothing (see the top) */
 const shadow = Deno.args[0] == "run" && Deno.args.includes("--dry-run")
-const nowS = () => performance.now() / 1000
-const sleep = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000))
+
+/** The real clock: the boards always run on it. */
+const realClock = {
+    now: () => performance.now() / 1000,
+    sleep: (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000)),
+    busy: (promise) => promise,
+}
+
+/**
+ * NETWORK_SAFETY_STEP_CLOCK=<seconds> (tests only): simulated time, so a run makes the same decisions however busy the
+ * machine is. Time stands still while anything runs (a command, an ask); once nothing does, it jumps to the earliest
+ * sleep's end (ties in the order they slept). The run exits when that passes <seconds>.
+ */
+function stepClock(endSeconds) {
+    let now = 0
+    let running = 0
+    let order = 0
+    let checkQueued = false
+    const sleepers = []
+    // a macrotask, so whatever a finished command or sleep resumed has reached its next await first
+    const advanceWhenIdle = () => {
+        if (checkQueued) {
+            return
+        }
+        checkQueued = true
+        setTimeout(() => {
+            checkQueued = false
+            if (running > 0 || !sleepers.length) {
+                return
+            }
+            sleepers.sort((a, b) => a.at - b.at || a.order - b.order)
+            const next = sleepers.shift()
+            if (next.at > endSeconds) {
+                Deno.exit(0)
+            }
+            now = next.at
+            next.resolve()
+            advanceWhenIdle()
+        }, 0)
+    }
+    return {
+        now: () => now,
+        sleep: (seconds) =>
+            new Promise((resolve) => {
+                sleepers.push({ at: now + seconds, order: order++, resolve })
+                advanceWhenIdle()
+            }),
+        busy: async (promise) => {
+            running++
+            try {
+                return await promise
+            } finally {
+                running--
+                advanceWhenIdle()
+            }
+        },
+    }
+}
+
+const stepClockEnd = Deno.env.get("NETWORK_SAFETY_STEP_CLOCK")
+const clock = stepClockEnd ? stepClock(Number(stepClockEnd)) : realClock
+const nowS = () => clock.now()
+const sleep = (seconds) => clock.sleep(seconds)
 const log = (...parts) => console.log(new Date().toISOString(), ...parts)
 
 /** Runs a command, never throws: {code, out}. code -1 = could not run or timed out. */
 async function run(argv, { timeoutSeconds = 30 } = {}) {
     try {
-        const output = await new Deno.Command(argv[0], {
+        const output = await clock.busy(new Deno.Command(argv[0], {
             args: argv.slice(1),
             stdout: "piped",
             stderr: "piped",
             signal: AbortSignal.timeout(timeoutSeconds * 1000),
-        }).output()
+        }).output())
         const decode = (bytes) => new TextDecoder().decode(bytes)
         return { code: output.code, out: decode(output.stdout) + decode(output.stderr) }
     } catch (error) {
@@ -317,12 +378,17 @@ const asked = { clients: 0, from: "", seenAt: -Infinity }
 /** The clients one Desktop reports: stations (unless stale) or TCP sessions, whichever is more; null = no answer. */
 async function askDesktop(config, url) {
     try {
-        const response = await fetch(url, { signal: AbortSignal.timeout(config.wifiDirectTimeoutSeconds * 1000) })
-        if (!response.ok) {
-            await response.body?.cancel()
+        const answer = await clock.busy((async () => {
+            const response = await fetch(url, { signal: AbortSignal.timeout(config.wifiDirectTimeoutSeconds * 1000) })
+            if (!response.ok) {
+                await response.body?.cancel()
+                return null
+            }
+            return await response.json()
+        })())
+        if (answer === null) {
             return null
         }
-        const answer = await response.json()
         const age = (Number(answer.now_ms) - Number(answer.updated_ms)) / 1000
         // a station list with a time on it must be fresh; one without (iw, asked just now) is
         const fresh = !(answer.updated_ms > 0) || !(age > config.wifiDirectStaleSeconds)
@@ -660,8 +726,10 @@ async function askSocket(path, request) {
 /** GOS's verdict on the second way in, asked over the internal network: {ok, reasons, ...} */
 async function secondaryVerdict(config) {
     try {
-        const response = await fetch(`${config.gosStatusUrl}/secondary`, { signal: AbortSignal.timeout(45000) })
-        return await response.json()
+        return await clock.busy((async () => {
+            const response = await fetch(`${config.gosStatusUrl}/secondary`, { signal: AbortSignal.timeout(45000) })
+            return await response.json()
+        })())
     } catch (error) {
         return { ok: false, reasons: [`GOS's network-safety didn't answer at ${config.gosStatusUrl} (${error?.name})`] }
     }
@@ -695,11 +763,13 @@ async function setPassword(name, password, keyMgmt = "wpa-psk") {
     const lines = password === null
         ? ["remove 802-11-wireless-security"]
         : [`set 802-11-wireless-security.key-mgmt ${keyMgmt}`, `set 802-11-wireless-security.psk ${password}`]
-    const child = new Deno.Command("nmcli", { args: ["connection", "edit", "id", name], stdin: "piped", stdout: "null", stderr: "null" }).spawn()
-    const writer = child.stdin.getWriter()
-    await writer.write(new TextEncoder().encode([...lines, "save persistent", "quit", ""].join("\n")))
-    await writer.close()
-    return (await child.status).code
+    return await clock.busy((async () => {
+        const child = new Deno.Command("nmcli", { args: ["connection", "edit", "id", name], stdin: "piped", stdout: "null", stderr: "null" }).spawn()
+        const writer = child.stdin.getWriter()
+        await writer.write(new TextEncoder().encode([...lines, "save persistent", "quit", ""].join("\n")))
+        await writer.close()
+        return (await child.status).code
+    })())
 }
 
 function joinFailure(ssid, error, gavePassword) {
