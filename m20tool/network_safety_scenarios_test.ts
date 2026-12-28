@@ -2,24 +2,12 @@
 // play each scenario, and both must make the same decisions (the same state transitions; in --dry-run the same
 // "WOULD run" changes). Prints a comparison table. Each run is on the tool's step clock (NETWORK_SAFETY_STEP_CLOCK:
 // simulated seconds that only move while nothing runs), so a busy machine can't change a decision. The compiled tool
-// is built here from the current script, the way build.ts builds it.
+// is built here from the current script (compileNetworkSafety).
 import { assert, assertEquals } from "@std/assert"
+import { compileNetworkSafety } from "./test_fixtures/compile_network_safety.ts"
 
 const here = new URL(".", import.meta.url).pathname
 const SCRIPT = `${here}board_files/aos/network_safety_main.js`
-
-/** `deno compile` the script for this computer into a temp folder, as m20tool/build.ts does for the board */
-async function compileTool(): Promise<{ path: string; dir: string }> {
-    const dir = Deno.makeTempDirSync({ prefix: "m20ns-bin-" })
-    const path = `${dir}/m20-network-safety`
-    const out = await new Deno.Command(Deno.execPath(), {
-        args: ["compile", "-A", "--no-config", "--no-check", "--no-code-cache", "--output", path, SCRIPT],
-        stdout: "piped",
-        stderr: "piped",
-    }).output()
-    assert(out.success, `deno compile failed: ${new TextDecoder().decode(out.stderr)}`)
-    return { path, dir }
-}
 
 // state in $NS_STATE: conn (current connection, empty = none), shows (device show calls)
 const NMCLI = `#!/bin/bash
@@ -262,7 +250,7 @@ async function play(command: string[], scenario: Scenario) {
 }
 
 Deno.test("network-safety scenarios: the compiled tool decides like the script, real and --dry-run", async () => {
-    const tool = await compileTool()
+    const tool = await compileNetworkSafety()
     try {
         const script = (extra: string[]) => [Deno.execPath(), "run", "-A", SCRIPT, "run", ...extra]
         const compiled = (extra: string[]) => [tool.path, "run", ...extra]

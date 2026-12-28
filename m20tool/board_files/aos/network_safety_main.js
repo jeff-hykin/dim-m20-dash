@@ -705,22 +705,24 @@ async function readLine(conn) {
 
 /** One request to a unix socket, its JSON answer (null when nothing listens there). */
 async function askSocket(path, request) {
-    let conn
-    try {
-        conn = await Deno.connect({ transport: "unix", path })
-    } catch {
-        return null
-    }
-    try {
-        await conn.write(new TextEncoder().encode(JSON.stringify(request) + "\n"))
-        return JSON.parse(await readLine(conn))
-    } finally {
+    return await clock.busy((async () => {
+        let conn
         try {
-            conn.close()
+            conn = await Deno.connect({ transport: "unix", path })
         } catch {
-            // already closed
+            return null
         }
-    }
+        try {
+            await conn.write(new TextEncoder().encode(JSON.stringify(request) + "\n"))
+            return JSON.parse(await readLine(conn))
+        } finally {
+            try {
+                conn.close()
+            } catch {
+                // already closed
+            }
+        }
+    })())
 }
 
 /** GOS's verdict on the second way in, asked over the internal network: {ok, reasons, ...} */

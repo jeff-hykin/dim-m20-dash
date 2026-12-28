@@ -40,19 +40,80 @@ const defaults = {
 
 // ---------------------------------------------------------------------------- helpers
 
-const nowS = () => performance.now() / 1000
-const sleep = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000))
+// the step clock (tests), as in board_files/aos/network_safety_main.js, so this old script runs on the same time
+/** The real clock: the boards always run on it. */
+const realClock = {
+    now: () => performance.now() / 1000,
+    sleep: (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000)),
+    busy: (promise) => promise,
+}
+
+/**
+ * NETWORK_SAFETY_STEP_CLOCK=<seconds> (tests only): simulated time, so a run makes the same decisions however busy the
+ * machine is. Time stands still while anything runs (a command, an ask); once nothing does, it jumps to the earliest
+ * sleep's end (ties in the order they slept). The run exits when that passes <seconds>.
+ */
+function stepClock(endSeconds) {
+    let now = 0
+    let running = 0
+    let order = 0
+    let checkQueued = false
+    const sleepers = []
+    // a macrotask, so whatever a finished command or sleep resumed has reached its next await first
+    const advanceWhenIdle = () => {
+        if (checkQueued) {
+            return
+        }
+        checkQueued = true
+        setTimeout(() => {
+            checkQueued = false
+            if (running > 0 || !sleepers.length) {
+                return
+            }
+            sleepers.sort((a, b) => a.at - b.at || a.order - b.order)
+            const next = sleepers.shift()
+            if (next.at > endSeconds) {
+                Deno.exit(0)
+            }
+            now = next.at
+            next.resolve()
+            advanceWhenIdle()
+        }, 0)
+    }
+    return {
+        now: () => now,
+        sleep: (seconds) =>
+            new Promise((resolve) => {
+                sleepers.push({ at: now + seconds, order: order++, resolve })
+                advanceWhenIdle()
+            }),
+        busy: async (promise) => {
+            running++
+            try {
+                return await promise
+            } finally {
+                running--
+                advanceWhenIdle()
+            }
+        },
+    }
+}
+
+const stepClockEnd = Deno.env.get("NETWORK_SAFETY_STEP_CLOCK")
+const clock = stepClockEnd ? stepClock(Number(stepClockEnd)) : realClock
+const nowS = () => clock.now()
+const sleep = (seconds) => clock.sleep(seconds)
 const log = (...parts) => console.log(new Date().toISOString(), ...parts)
 
 /** Runs a command, never throws: {code, out}. code -1 = could not run or timed out. */
 async function run(argv, { timeoutSeconds = 30 } = {}) {
     try {
-        const output = await new Deno.Command(argv[0], {
+        const output = await clock.busy(new Deno.Command(argv[0], {
             args: argv.slice(1),
             stdout: "piped",
             stderr: "piped",
             signal: AbortSignal.timeout(timeoutSeconds * 1000),
-        }).output()
+        }).output())
         const decode = (bytes) => new TextDecoder().decode(bytes)
         return { code: output.code, out: decode(output.stdout) + decode(output.stderr) }
     } catch (error) {

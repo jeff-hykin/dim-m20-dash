@@ -28,37 +28,35 @@ esac
 exit 0
 `
 
-/** the dongle's driver socket: answers `status` with a joined station on rtwlan1 (or nothing, when `joined` is off) */
-function fakeDongle(path: string, joined: { on: boolean }) {
+const JOINED = { state: "connected", interface: "rtwlan1", ip: "10.10.151.148", dns: ["10.10.128.1"], ssid: "office" }
+
+/**
+ * The dongle's driver socket, and the test's clock: the loop asks it `status` once a probe and, on the step clock, no
+ * simulated time passes while that ask waits, so `onLoopAsk` looks at (and changes) the world at the same point of
+ * every run. It answers a joined station, or (unplugged) closes without an answer, like a driver that isn't there.
+ * Asks made while `world.fetching` (the test's own HTTP request, through the tool's handler) are answered right away.
+ */
+function fakeDongle(path: string, onLoopAsk: () => Promise<void>, world: { unplugged: boolean; fetching: boolean }) {
     const listener = Deno.listen({ transport: "unix", path })
+    const answer = async (conn: Deno.UnixConn) => {
+        try {
+            await conn.read(new Uint8Array(4096))
+            if (!world.fetching) {
+                await onLoopAsk()
+            }
+            if (!world.unplugged) {
+                await conn.write(new TextEncoder().encode(JSON.stringify({ ok: true, sta: JOINED }) + "\n"))
+            }
+        } finally {
+            conn.close()
+        }
+    }
     ;(async () => {
         for await (const conn of listener) {
-            const buffer = new Uint8Array(4096)
-            await conn.read(buffer)
-            const sta = joined.on
-                ? {
-                    state: "connected",
-                    interface: "rtwlan1",
-                    ip: "10.10.151.148",
-                    dns: ["10.10.128.1"],
-                    ssid: "office",
-                }
-                : { state: "connecting", interface: "rtwlan1", ip: null, dns: [] }
-            await conn.write(new TextEncoder().encode(JSON.stringify({ ok: true, sta }) + "\n"))
-            conn.close()
+            answer(conn).catch(() => {})
         }
     })()
     return listener
-}
-
-async function until(what: string, check: () => boolean, seconds = 40) {
-    for (let i = 0; i < seconds * 4; i++) {
-        if (check()) {
-            return
-        }
-        await new Promise((resolve) => setTimeout(resolve, 250))
-    }
-    throw new Error(`timed out waiting for ${what}`)
 }
 
 Deno.test("network-safety gos: Primary, then the dongle takes over (route, Tailscale, DNS), then back after 6 good probes", async () => {
@@ -75,6 +73,8 @@ Deno.test("network-safety gos: Primary, then the dongle takes over (route, Tails
         Deno.writeTextFileSync(`${dir}/bin/${tool}`, FAKE, { mode: 0o755 })
     }
     const port = 20000 + Math.floor(Math.random() * 20000)
+    const probeSeconds = 0.3
+    const secondaryCacheSeconds = 20
     Deno.writeTextFileSync(
         `${dir}/config.json`,
         JSON.stringify({
@@ -82,15 +82,95 @@ Deno.test("network-safety gos: Primary, then the dongle takes over (route, Tails
             // the loopback stands in for the robot's internal network
             internalPrefix: "127.0.0.",
             aosGateway: "127.0.0.2",
-            probeSeconds: 0.3,
+            probeSeconds,
+            secondaryCacheSeconds,
             stateFile: `${dir}/state.json`,
             controlSocket: `${dir}/control.sock`,
             dongleControl: `${dir}/rtl.sock`,
             statusPort: port,
         }),
     )
-    const joined = { on: true }
-    const dongle = fakeDongle(`${dir}/rtl.sock`, joined)
+    const state = () => JSON.parse(read("state.json") || "{}").state
+    const world = { unplugged: false, fetching: false }
+    const secondary = async () => {
+        world.fetching = true
+        try {
+            return await (await fetch(`http://127.0.0.1:${port}/secondary`)).json()
+        } finally {
+            world.fetching = false
+        }
+    }
+    // each phase: when the world looks like `ready`, check it and act (at a loop ask: simulated time stands still)
+    let asksUnplugged = 0
+    const phases: { what: string; ready: () => boolean; act: () => void | Promise<void> }[] = [
+        {
+            what: "Primary with the dongle on standby",
+            ready: () => state() == "Primary" && read("routes").includes("metric 4000"),
+            act: () => {
+                assert(read("routes").includes("default via 127.0.0.2 dev lo"), read("routes"))
+                assert(read("rules").includes("INPUT -i rtwlan1 -p udp --dport 41641 -j DROP"), read("rules"))
+                assertEquals(read("dns-rtwlan1"), "")
+                // the path through AOS stops answering: 3 failures -> the dongle carries the default route and Tailscale
+                Deno.writeTextFileSync(`${dir}/primary-down`, "")
+            },
+        },
+        {
+            what: "Dongle",
+            ready: () => state() == "Dongle" && read("routes").includes("default dev rtwlan1 metric 50"),
+            act: async () => {
+                assert(!read("routes").includes("rtwlan1 metric 4000"), read("routes"))
+                assertEquals(read("rules").trim(), "")
+                assertEquals(read("dns-rtwlan1").trim(), "10.10.128.1")
+                // the secondary verdict over HTTP (what AOS asks before a Wi-Fi change)
+                const verdict = await secondary()
+                assertEquals([verdict.ok, verdict.internet, verdict.tailscale], [true, true, true])
+                // AOS's path is back: only after 6 good probes in a row does it go back
+                Deno.removeSync(`${dir}/primary-down`)
+            },
+        },
+        {
+            what: "Primary again",
+            ready: () => state() == "Primary" && read("routes").includes("rtwlan1 metric 4000"),
+            act: () => {
+                assert(read("rules").includes("OUTPUT -o rtwlan1 -p udp --sport 41641 -j DROP"))
+                assertEquals(read("dns-rtwlan1"), "")
+                // unplugged: not a failure, just no second way in
+                world.unplugged = true
+            },
+        },
+        {
+            what: "the cached verdict expired, unplugged",
+            // enough probes (at least probeSeconds of simulated time each) for the last verdict to expire
+            ready: () => ++asksUnplugged > Math.ceil((secondaryCacheSeconds + 1) / probeSeconds),
+            act: async () => {
+                const none = await secondary()
+                assertEquals(none.ok, false)
+                assert(none.reasons[0].includes("isn't running"), JSON.stringify(none))
+                assertEquals(state(), "Primary")
+            },
+        },
+    ]
+    let phase = 0
+    let failed: unknown = null
+    let finish = () => {}
+    const finished = new Promise<void>((resolve) => (finish = resolve))
+    const onLoopAsk = async () => {
+        if (phase >= phases.length || failed) {
+            return
+        }
+        try {
+            if (phases[phase].ready()) {
+                await phases[phase].act()
+                if (++phase == phases.length) {
+                    finish()
+                }
+            }
+        } catch (error) {
+            failed = error
+            finish()
+        }
+    }
+    const dongle = fakeDongle(`${dir}/rtl.sock`, onLoopAsk, world)
     const child = new Deno.Command(Deno.execPath(), {
         args: ["run", "-A", SCRIPT, "run"],
         env: {
@@ -98,67 +178,35 @@ Deno.test("network-safety gos: Primary, then the dongle takes over (route, Tails
             FAKE: dir,
             NETWORK_SAFETY_DIR: dir,
             NETWORK_SAFETY_TEST: "1",
+            // simulated time: it only moves while nothing runs (see the tool); it gives up after 600 s of it
+            NETWORK_SAFETY_STEP_CLOCK: "600",
             NO_COLOR: "1",
         },
         stdout: "piped",
         stderr: "piped",
     }).spawn()
-    let out = ""
-    ;(async () => {
-        for await (const chunk of child.stdout.pipeThrough(new TextDecoderStream())) {
-            out += chunk
-        }
-    })()
-    const state = () => JSON.parse(read("state.json") || "{}").state
+    const output = child.output()
     try {
-        await until(
-            "Primary with the dongle on standby",
-            () => state() == "Primary" && read("routes").includes("metric 4000"),
-        )
-        assert(read("routes").includes("default via 127.0.0.2 dev lo"), read("routes"))
-        assert(read("rules").includes("INPUT -i rtwlan1 -p udp --dport 41641 -j DROP"), read("rules"))
-        assertEquals(read("dns-rtwlan1"), "")
-
-        // the path through AOS stops answering: 3 failures -> the dongle carries the default route and Tailscale
-        Deno.writeTextFileSync(`${dir}/primary-down`, "")
-        await until("Dongle", () => state() == "Dongle" && read("routes").includes("default dev rtwlan1 metric 50"))
-        assert(!read("routes").includes("rtwlan1 metric 4000"), read("routes"))
-        assertEquals(read("rules").trim(), "")
-        assertEquals(read("dns-rtwlan1").trim(), "10.10.128.1")
-        assert(out.includes("uplink: Primary -> Dongle"), out)
-
-        // the secondary verdict over HTTP (what AOS asks before a Wi-Fi change)
-        const verdict = await (await fetch(`http://127.0.0.1:${port}/secondary`)).json()
-        assertEquals([verdict.ok, verdict.internet, verdict.tailscale], [true, true, true])
-
-        // AOS's path is back: only after 6 good probes in a row does it go back
-        Deno.removeSync(`${dir}/primary-down`)
-        await until("Primary again", () => state() == "Primary" && read("routes").includes("rtwlan1 metric 4000"))
-        assert(read("rules").includes("OUTPUT -o rtwlan1 -p udp --sport 41641 -j DROP"))
-        assertEquals(read("dns-rtwlan1"), "")
-        const lines = out.split("\n")
-        const down = lines.findIndex((l) => l.includes("Primary -> Dongle"))
-        const back = lines.findIndex((l) => l.includes("Dongle -> Primary"))
-        assert(back > down && lines[back].includes("answered 6 in a row"), out)
-
-        // unplugged (no driver socket): not a failure, just no second way in
-        dongle.close()
-        Deno.removeSync(`${dir}/rtl.sock`)
-        await new Promise((resolve) => setTimeout(resolve, 21000))
-        const none = await (await fetch(`http://127.0.0.1:${port}/secondary`)).json()
-        assertEquals(none.ok, false)
-        assert(none.reasons[0].includes("isn't running"), JSON.stringify(none))
-        assertEquals(state(), "Primary")
-    } finally {
-        child.kill("SIGKILL")
-        await child.status
-        await child.stderr.cancel()
-        try {
-            dongle.close()
-        } catch {
-            // closed above
+        const exited = await Promise.race([finished.then(() => false), child.status.then(() => true)])
+        if (failed) {
+            throw failed
         }
+        assert(!exited, `the tool stopped before: ${phases[phase]?.what}`)
+    } finally {
+        try {
+            child.kill("SIGKILL")
+        } catch {
+            // already exited
+        }
+        const out = new TextDecoder().decode((await output).stdout)
+        dongle.close()
         Deno.removeSync(dir, { recursive: true })
+        if (!failed && phase == phases.length) {
+            const lines = out.split("\n")
+            const down = lines.findIndex((l) => l.includes("uplink: Primary -> Dongle"))
+            const back = lines.findIndex((l) => l.includes("Dongle -> Primary"))
+            assert(down >= 0 && back > down && lines[back].includes("answered 6 in a row"), out)
+        }
     }
 })
 
