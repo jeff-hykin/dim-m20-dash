@@ -11,12 +11,13 @@ import json, struct, sys, time
 request = json.loads(sys.argv[2])
 out = sys.stdout.buffer
 for i in range(40):
+    # the counts before the samples they count: once a sample is written its stream's received count is already in
+    body = json.dumps({t["key"]: {"received": i + 1, "skipped": 0, "dropped": 0} for t in request["topics"]}).encode()
+    out.write(struct.pack("<BI", 2, len(body)) + body)
     for topic in request["topics"]:
         key = topic["key"].encode()
         payload = bytes([i % 256]) * 20000
         out.write(struct.pack("<BH", 1, len(key)) + key + struct.pack("<QI", time.time_ns(), len(payload)) + payload)
-    body = json.dumps({t["key"]: {"received": i + 1, "skipped": 0, "dropped": 0} for t in request["topics"]}).encode()
-    out.write(struct.pack("<BI", 2, len(body)) + body)
     out.flush()
     time.sleep(0.01)
 sys.stdin.read()
