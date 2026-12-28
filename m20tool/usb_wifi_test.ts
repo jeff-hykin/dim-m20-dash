@@ -3,7 +3,7 @@ import { assert, assertEquals } from "@std/assert"
 import { describe } from "./board.ts"
 import { planLines } from "./board_step.ts"
 import { MASK } from "./scripts.ts"
-import { stepById } from "./steps.ts"
+import { randomDongleMac, stepById } from "./steps.ts"
 import { readNar } from "./usb_wifi.ts"
 
 const PASSWORD = "hunter2-Sekr3t!"
@@ -18,6 +18,14 @@ Deno.test("the USB Wi-Fi step's plan shows ******** and never the password, and 
             assert(!action.argv.join(" ").includes(PASSWORD))
         }
         assert(!describe(action).includes(PASSWORD))
+    }
+})
+
+Deno.test("a dongle's random MAC is unicast and locally administered", () => {
+    for (let i = 0; i < 64; i++) {
+        const mac = randomDongleMac()
+        assert(/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(mac), mac)
+        assertEquals(parseInt(mac.slice(0, 2), 16) & 0x03, 0x02, mac)
     }
 })
 
@@ -171,6 +179,7 @@ Deno.test("gos/usb-wifi: installs rtl8851bu serve in place of the old station-on
             before.todos.join("\n"),
         )
         assert(before.todos.some((t) => t.includes("/etc/rtl8851bu-go/pw")), before.todos.join("\n"))
+        assert(before.todos.some((t) => t.includes("/etc/rtl8851bu/mac")), before.todos.join("\n"))
         await gosStep(fake, "apply", { ...params, upload, live: before.data!.live })
 
         assertEquals((await gosStep(fake, "check", params)).todos, [])
@@ -178,9 +187,12 @@ Deno.test("gos/usb-wifi: installs rtl8851bu serve in place of the old station-on
         assert(!there(upload), "the upload is still there")
         const unit = read("/etc/systemd/system/rtl8851bu-go.service")
         assert(
-            unit.includes("rtl8851bu serve --mode both") && unit.includes("--sta-config /etc/rtl8851bu/config"),
+            unit.includes("rtl8851bu serve --mode both") && unit.includes("--sta-config /etc/rtl8851bu/config") &&
+                unit.includes("--mac-file /etc/rtl8851bu/mac"),
             unit,
         )
+        const mac = read("/etc/rtl8851bu/mac").trim()
+        assertEquals(parseInt(mac.slice(0, 2), 16) & 0x03, 0x02, mac)
         assertEquals(read("/etc/rtl8851bu/config"), `ssid=office\npassword=${PASSWORD}\n`)
         assertEquals(Deno.statSync(`${root}/etc/rtl8851bu/config`).mode! & 0o777, 0o600)
         const passphrase = read("/etc/rtl8851bu-go/pw").trim()
@@ -201,6 +213,7 @@ Deno.test("gos/usb-wifi: installs rtl8851bu serve in place of the old station-on
         assert(!/restart|disable|start rtl8851bu-go/.test(log.replace("is-active", "")), log)
         assert(read("/etc/rtl8851bu/config").includes("hostname=m20-gos"))
         assertEquals(read("/etc/rtl8851bu-go/pw").trim(), passphrase)
+        assertEquals(read("/etc/rtl8851bu/mac").trim(), mac)
 
         // another network: the config is rewritten and the service restarted
         const other = await gosStep(fake, "check", { ...params, ssid: "lab" })
@@ -214,7 +227,7 @@ Deno.test("gos/usb-wifi: installs rtl8851bu serve in place of the old station-on
         assert(!there("/etc/systemd/system/rtl8851bu-go.service"))
         assert(
             there("/usr/local/libexec/rtl8851bu/rtl8851bu") && there("/etc/rtl8851bu/config") &&
-                there("/etc/rtl8851bu-go/pw"),
+                there("/etc/rtl8851bu-go/pw") && there("/etc/rtl8851bu/mac"),
         )
         assert(Deno.readTextFileSync(`${fake}/log`).includes("systemctl disable --now rtl8851bu-go.service"))
     } finally {

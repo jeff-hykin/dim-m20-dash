@@ -168,13 +168,15 @@ the later ones need stops it: this computer's key on GOS / AOS, and network-safe
      the dimos nix cache (R2). `usb_wifi.ts` downloads the pinned build over plain HTTPS (no nix here) and checks its
      hash; GOS gets `/usr/local/libexec/rtl8851bu/rtl8851bu`, `rtl8851bu-go.service`, a root-only
      `/etc/rtl8851bu/config` (rewritten only when it names another network: Desktop's `ctl connect` changes it too) and,
-     once, a random group passphrase in `/etc/rtl8851bu-go/pw`. The old station-only `rtl8851bu.service` is stopped and
+     once, a random group passphrase in `/etc/rtl8851bu-go/pw` and a random locally administered MAC in
+     `/etc/rtl8851bu/mac` (the unit's `--mac-file`: dongles can share one efuse MAC, which gave two dogs the same DHCP
+     address; the group uses it, the station a variant with another first byte). The old station-only `rtl8851bu.service` is stopped and
      removed. The group is `DIRECT-xy-m20` at 192.168.49.1 on `rtwlan0`; the link is `rtwlan1`, a fallback: only a
      default route at metric 4000 (GOS's kernel has no policy routing), so only sockets bound to it use it
      (`curl --interface rtwlan1`) until eth0's default goes away, and Tailscale's WireGuard UDP is dropped on it so
      Tailscale never prefers it. Desktop's mode (internet, direct, both) lives in `/var/lib/rtl8851bu/settings`, which
-     setup leaves alone. `m20tool setup-step gos/usb-wifi --revert` stops and removes the unit (binary, network and
-     passphrase stay). A new build: `deno run -A scripts/push_prebuilt.ts` in rtl8851bu_mac prints the three pins for
+     setup leaves alone. `m20tool setup-step gos/usb-wifi --revert` stops and removes the unit (binary, network,
+     passphrase and MAC stay). A new build: `deno run -A scripts/push_prebuilt.ts` in rtl8851bu_mac prints the three pins for
      `usb_wifi.ts`.
    - network-safety on GOS (the same compiled tool, role `gos`): GOS's default route via AOS on eth0, and the USB Wi-Fi
      dongle (always joined) taking over the default route and Tailscale while that path is down, back once it answers

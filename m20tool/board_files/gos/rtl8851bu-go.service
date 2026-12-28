@@ -4,8 +4,9 @@ After=network.target
 Conflicts=rtl8851bu.service
 
 [Service]
+# /etc/rtl8851bu/mac: this dog's random dongle address (the group's; the station's differs in its first byte)
 # the mode (internet, direct, both) Desktop picks is kept in /var/lib/rtl8851bu/settings and wins over --mode
-ExecStart=/usr/local/libexec/rtl8851bu/rtl8851bu serve --mode both --name m20 --password-file /etc/rtl8851bu-go/pw --channel 149 --sta-config /etc/rtl8851bu/config --control-group user --routing off
+ExecStart=/usr/local/libexec/rtl8851bu/rtl8851bu serve --mode both --name m20 --password-file /etc/rtl8851bu-go/pw --channel 149 --sta-config /etc/rtl8851bu/config --control-group user --routing off --mac-file /etc/rtl8851bu/mac
 Restart=always
 RestartSec=2
 
